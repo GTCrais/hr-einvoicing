@@ -23,7 +23,8 @@ use InvalidArgumentException;
  * A VAT category is an array of the id ("S" standard, "E" exempt, "O" outside the scope of VAT, which every line of an
  * issuer outside the VAT system is), the Croatian name ("HR:PDV25", "HR:E", "HR:O"), the percent and the exemption's
  * code and reason (null for a standard rate); categories() groups the lines by id and rate and adds "base" and "tax"
- * to each. A party is an array of its OIB, legal name, street, city, postal code and country.
+ * to each. A party is an array of its OIB, legal name, street, city, postal code and country; the issuer's may also
+ * carry "legalInformation", what a company states of itself beside its name (supplierParty()).
  */
 trait WritesHrUbl
 {
@@ -99,9 +100,14 @@ trait WritesHrUbl
 
 	/**
 	 * The issuer: by OIB as the endpoint and the identifier, its registered seat, its VAT identifier (or its OIB under
-	 * the "FRE" scheme outside the VAT system), its legal name, and the operator who issues on its behalf.
+	 * the "FRE" scheme outside the VAT system), its legal name, and the operator who issues on its behalf. Beside its
+	 * name the issuer may state what it has to say of itself as a company ("legalInformation", EN 16931's BT-33, "Seller
+	 * additional legal information"), written as cbc:CompanyLegalForm after the legal entity's name and identifier,
+	 * where UBL has it: for a Croatian company what the law asks its business papers to name, such as the court it is
+	 * registered at with its number there, its share capital and its management board. It is one text, as the issuer
+	 * words it, and a blank one is left out. The buyer has no such term in EN 16931.
 	 *
-	 * @param  array{oib: string, name: string, street: ?string, city: ?string, postalCode: ?string, country: string}  $party
+	 * @param  array{oib: string, name: string, street: ?string, city: ?string, postalCode: ?string, country: string, legalInformation?: ?string}  $party
 	 */
 	protected function supplierParty(DOMElement $root, array $party, bool $vatRegistered, string $operatorOib, string $operatorName): void
 	{
@@ -119,6 +125,7 @@ trait WritesHrUbl
 		$legal = $this->child($element, 'cac:PartyLegalEntity');
 		$this->leaf($legal, 'cbc:RegistrationName', $party['name']);
 		$this->leaf($legal, 'cbc:CompanyID', $party['oib']);
+		$this->leaf($legal, 'cbc:CompanyLegalForm', $party['legalInformation'] ?? null);
 
 		$contact = $this->child($supplier, 'cac:SellerContact');
 		$this->leaf($contact, 'cbc:ID', $operatorOib);

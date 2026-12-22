@@ -250,7 +250,11 @@ class InvoiceXml
 The arrays the methods take:
 
 - **A party**: `oib`, `name` (the legal name), `street`, `city`, `postalCode`, `country` (`HR` for a Croatian
-  company, which also gets its VAT identifier).
+  company, which also gets its VAT identifier). The issuer's (`supplierParty()`) may also carry `legalInformation`,
+  what a company has to state of itself beside its name (EN 16931's BT-33, "Seller additional legal information",
+  written as `cbc:CompanyLegalForm`), in one text as you word it, such as a Croatian company's
+  `Trgovački sud u Zagrebu, MBS 080000000 · Temeljni kapital 2.500,00 EUR, uplaćen u cijelosti · Uprava: Ana Anić`.
+  A blank one, like none, writes no element.
 - **A line**: `id` (1, 2, …), `name`, `quantity`, `net` (after discounts), `tax`, `unit` (the net unit price), `kpd`
   (the KPD 2025 classification code, or null) and `category`.
 - **A VAT category**: `id` (`S` standard, `E` exempt), `name` (`HR:PDV25`, `HR:E`), `percent`, and for an exemption
