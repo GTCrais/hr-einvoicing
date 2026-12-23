@@ -317,3 +317,27 @@ it('names a buyer that receives e-invoices by business unit by its unit\'s code 
 		->and(fn () => $identifier([...$customer, 'businessUnit' => 'PJ 12']))->toThrow(InvalidArgumentException::class, 'no space or colon')
 		->and(fn () => $identifier([...$customer, 'businessUnit' => 'HR99:12']))->toThrow(InvalidArgumentException::class, 'no space or colon');
 });
+
+it('states what a company says of itself beside its name after the seller\'s name and OIB, word for word, and writes no element for a blank one, for none, or for the buyer', function () {
+	['supplier' => $supplier, 'customer' => $customer] = exampleInvoice();
+	$information = 'Trgovački sud u Zagrebu, MBS 080000000 · Temeljni kapital 2.500,00 EUR, uplaćen u cijelosti · Banka: Primjer & sin <banka> d.d.';
+	// The buyer has no such term in EN 16931, so one given with it is not written
+	$build = fn (array $seller) => (new ExampleInvoiceBuilder)->build(exampleInvoice(['supplier' => $seller, 'customer' => [...$customer, 'legalInformation' => $information]]));
+	$legalEntity = fn (string $xml, string $party) => collect(iterator_to_array(exampleXpath($xml)->query('/inv:Invoice/cac:' . $party . '/cac:Party/cac:PartyLegalEntity/*')))
+		->mapWithKeys(fn (DOMElement $element) => [$element->nodeName => $element->textContent])->all();
+	$nameAndOib = ['cbc:RegistrationName' => 'Poliklinika Primjer d.o.o.', 'cbc:CompanyID' => '12345678903'];
+
+	$stated = $build([...$supplier, 'legalInformation' => $information]);
+
+	// Compared with their order, which is the one the schema asks for
+	expect(UblSchema::errors($stated))->toBe([])
+		->and($legalEntity($stated, 'AccountingSupplierParty'))->toBe([...$nameAndOib, 'cbc:CompanyLegalForm' => $information])
+		->and($legalEntity($stated, 'AccountingCustomerParty'))->toBe(['cbc:RegistrationName' => 'Tvrtka Kupac d.o.o.', 'cbc:CompanyID' => '98765432106']);
+
+	foreach (['blank' => [...$supplier, 'legalInformation' => " \t "], 'missing' => $supplier] as $which => $seller) {
+		$unstated = $build($seller);
+
+		expect(UblSchema::errors($unstated))->toBe([], $which)
+			->and($legalEntity($unstated, 'AccountingSupplierParty'))->toBe($nameAndOib, $which);
+	}
+});
