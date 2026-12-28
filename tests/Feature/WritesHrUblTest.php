@@ -34,7 +34,7 @@ function exampleInvoice(array $overrides = []): array
 		'supplier' => ['oib' => '12345678903', 'name' => 'Poliklinika Primjer d.o.o.', 'street' => 'Ilica 1', 'city' => 'Zagreb', 'postalCode' => '10000', 'country' => 'HR'],
 		'operator' => 'Ana Horvat',
 		'customer' => ['oib' => '98765432106', 'name' => 'Tvrtka Kupac d.o.o.', 'street' => 'Vukovarska 10', 'city' => 'Split', 'postalCode' => '21000', 'country' => 'HR'],
-		'iban' => 'HR12 1001 0051 8630 0016 0',
+		'iban' => 'HR10 9999 9991 2345 6789 0',
 		'lines' => [
 			['name' => 'Sistematski pregled', 'quantity' => 2, 'net' => 160.0, 'tax' => 0.0, 'kpd' => '86.22.19', 'category' => exemption('VATEX-EU-132-1C', 'Oslobođeno PDV-a: zdravstvena usluga')],
 			['name' => 'Krema za sunčanje', 'quantity' => 1, 'net' => 20.0, 'tax' => 5.0, 'kpd' => '20.42.19', 'category' => standardRate(25.0)],
@@ -70,7 +70,7 @@ it('writes an invoice the schema takes: the heading, both parties by OIB, VAT by
 		->and($xpath->evaluate('string(/inv:Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyTaxScheme/cbc:CompanyID)'))->toBe('HR12345678903')
 		->and($xpath->evaluate('string(/inv:Invoice/cac:AccountingSupplierParty/cac:SellerContact/cbc:Name)'))->toBe('Ana Horvat')
 		->and($xpath->evaluate('string(/inv:Invoice/cac:AccountingCustomerParty/cac:Party/cac:PartyIdentification/cbc:ID)'))->toBe('9934:98765432106')
-		->and($xpath->evaluate('string(/inv:Invoice/cac:PaymentMeans/cac:PayeeFinancialAccount/cbc:ID)'))->toBe('HR1210010051863000160')
+		->and($xpath->evaluate('string(/inv:Invoice/cac:PaymentMeans/cac:PayeeFinancialAccount/cbc:ID)'))->toBe('HR1099999991234567890')
 		// Standard rates first, the highest first, then the exemption with its code and reason
 		->and(collect(iterator_to_array($xpath->query('/inv:Invoice/cac:TaxTotal/cac:TaxSubtotal/cac:TaxCategory/cbc:Percent')))->map->textContent->all())->toBe(['25', '5', '0'])
 		->and($xpath->evaluate('string(/inv:Invoice/cac:TaxTotal/cac:TaxSubtotal[3]/cac:TaxCategory/cbc:TaxExemptionReasonCode)'))->toBe('VATEX-EU-132-1C')

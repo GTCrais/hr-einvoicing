@@ -176,7 +176,7 @@ it('reads the document standing from the outbox list and leaves the fiscalizatio
 		'https://demo.moj-eracun.hr/api/fiscalization/statusOutbox' => Http::response(['message' => 'Nije moguće pronaći status poruke o fiskalizaciji.', 'traceId' => 'a2fc9bec'], 404),
 	]);
 
-	expect(app(MojEracunClient::class)->status('3687370'))->toBe(['status' => DocumentStatus::SENT, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false]);
+	expect(app(MojEracunClient::class)->status('3687370'))->toBe(['status' => DocumentStatus::SENT, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => [], 'paymentReportTimesAreReceipt' => false]);
 
 	Http::assertSent(fn (Request $request) => $request->url() === 'https://demo.moj-eracun.hr/apis/v2/queryOutbox' && $request['electronicId'] === 3687370);
 });
@@ -187,7 +187,7 @@ it('keeps the standing when the tax authority\'s answers cannot be read and says
 		'https://demo.moj-eracun.hr/api/fiscalization/statusOutbox' => Http::response(['message' => 'Service Unavailable'], 503),
 	]);
 
-	expect(app(MojEracunClient::class)->status('3687370'))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => 'HTTP 503: Service Unavailable', 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false]);
+	expect(app(MojEracunClient::class)->status('3687370'))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => 'HTTP 503: Service Unavailable', 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => null, 'paymentReportTimesAreReceipt' => false]);
 });
 
 it('names a refused, a reported and a delivered document, and says the status name of a refused one as the reason', function () {
@@ -200,7 +200,7 @@ it('names a refused, a reported and a delivered document, and says the status na
 	]);
 	$client = app(MojEracunClient::class);
 
-	expect($client->status('1'))->toBe(['status' => DocumentStatus::REFUSED, 'fiscalization' => null, 'error' => 'Odbijen', 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false])
+	expect($client->status('1'))->toBe(['status' => DocumentStatus::REFUSED, 'fiscalization' => null, 'error' => 'Odbijen', 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => [], 'paymentReportTimesAreReceipt' => false])
 		->and($client->status('2')['status'])->toBe(DocumentStatus::REPORTED)
 		->and($client->status('3')['status'])->toBe(DocumentStatus::DELIVERED);
 
@@ -222,7 +222,7 @@ it('reads a document it could not process or deliver as refused and final, whate
 	]);
 	$client = app(MojEracunClient::class);
 	$since = Carbon::parse('2026-10-22 14:48:09', 'UTC');
-	$refused = ['status' => DocumentStatus::REFUSED, 'fiscalization' => null, 'error' => 'Neuspjelo', 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false];
+	$refused = ['status' => DocumentStatus::REFUSED, 'fiscalization' => null, 'error' => 'Neuspjelo', 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => [], 'paymentReportTimesAreReceipt' => false];
 
 	// Never exchanged, so the tax authority never saw it and no report of it exists
 	expect($client->status('5'))->toBe($refused)
@@ -268,7 +268,10 @@ it('takes the tax authority answer about the document itself, the latest one, an
 		]),
 	]);
 
-	expect(app(MojEracunClient::class)->status('3687370'))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => FiscalizationStatus::FAILED, 'error' => 'S005 Poruka nije u skladu s XML shemom', 'payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'paymentReports' => 2, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => 'S005 Poruka nije u skladu s XML shemom', 'deliveryRetriesUntil' => null, 'accepted' => false]);
+	expect(app(MojEracunClient::class)->status('3687370'))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => FiscalizationStatus::FAILED, 'error' => 'S005 Poruka nije u skladu s XML shemom', 'payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'paymentReports' => 2, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => 'S005 Poruka nije u skladu s XML shemom', 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => [
+		['at' => '2026-10-22T16:50:00.000000+02:00', 'status' => FiscalizationStatus::FISCALIZED, 'error' => null, 'reference' => null, 'amount' => null],
+		['at' => '2026-10-22T16:55:00.000000+02:00', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'reference' => null, 'amount' => null],
+	], 'paymentReportTimesAreReceipt' => false]);
 });
 
 it('takes the tax authority\'s latest answer by the moment it was given, not by the text of its date, whose offset changes the night summer time ends', function () {
@@ -290,12 +293,18 @@ it('takes the tax authority\'s latest answer by the moment it was given, not by 
 				['status' => 0, 'messageType' => 0, 'dateOfFiscalization' => '2026-10-25T02:00:00+01:00'],
 				[...$refused, 'messageType' => 3, 'dateOfFiscalization' => '2026-10-25T02:40:00+02:00'],
 				['status' => 2, 'messageType' => 3, 'dateOfFiscalization' => null],
+			]))
+			// Within one second the one listed last is the latest, whatever the fractions say
+			->push($answers([
+				['status' => 0, 'messageType' => 3, 'dateOfFiscalization' => '2026-10-25T10:00:00.9+01:00'],
+				[...$refused, 'messageType' => 3, 'dateOfFiscalization' => '2026-10-25T10:00:00.1+01:00'],
 			])),
 	]);
 	$client = app(MojEracunClient::class);
 
 	expect($client->status('3687370'))->toMatchArray(['fiscalization' => FiscalizationStatus::FISCALIZED, 'error' => null, 'payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 2])
-		->and($client->status('3687370'))->toMatchArray(['fiscalization' => FiscalizationStatus::FISCALIZED, 'error' => null, 'payment' => FiscalizationStatus::WAITING, 'paymentError' => null, 'paymentReports' => 2]);
+		->and($client->status('3687370'))->toMatchArray(['fiscalization' => FiscalizationStatus::FISCALIZED, 'error' => null, 'payment' => FiscalizationStatus::WAITING, 'paymentError' => null, 'paymentReports' => 2])
+		->and($client->status('3687370'))->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 'paymentReports' => 2]);
 });
 
 it('reads a date of the tax authority\'s answers written without an offset in Croatian time, whatever zone the app runs in, so it orders right beside one written with an offset', function () {
@@ -350,6 +359,134 @@ it('reads a message the tax authority has not answered yet, one without a status
 	]);
 
 	expect(app(MojEracunClient::class)->status('3687370'))->toMatchArray(['fiscalization' => FiscalizationStatus::WAITING, 'error' => null, 'payment' => FiscalizationStatus::WAITING, 'paymentError' => null, 'paymentReports' => 1, 'answersError' => null]);
+});
+
+it('lists the payment reports oldest first by the moment each message names, to the fraction of a second, never by the listing or the text of the date, one without an offset in Croatian time and those without a moment last', function () {
+	$report = fn (string $reference, ?string $date) => ['status' => 0, 'messageType' => 3, 'dateOfFiscalization' => $date, 'fiscalizationRequestId' => $reference];
+	Http::fake([
+		'https://demo.moj-eracun.hr/apis/v2/queryOutbox' => Http::response([['ElectronicId' => 3687370, 'StatusId' => 40]]),
+		'https://demo.moj-eracun.hr/api/fiscalization/statusOutbox' => Http::response([['electronicId' => 3687370, 'messages' => [
+			$report('blank', ''),
+			// 25 minutes after the one of 02:40 summer time, the night summer time ends
+			$report('winter', '2026-10-25T02:05:00+01:00'),
+			$report('summer', '2026-10-25T02:40:00+02:00'),
+			// The same moment three ways, as listed
+			$report('same-1', '2026-10-25T01:00:00+02:00'),
+			$report('same-2', '2026-10-24T23:00:00Z'),
+			$report('same-3', '2026-10-25T01:00:00'),
+			// Half an hour before those in Croatian time, an hour and a half after them if read in the app's UTC
+			$report('no-offset', '2026-10-25T00:30:00.25'),
+			// 150 milliseconds before it, within the same second
+			$report('first', '2026-10-24T22:30:00.1Z'),
+			$report('unreadable', 'nije vrijeme'),
+			$report('none', null),
+		]]]),
+	]);
+
+	$answer = app(MojEracunClient::class)->status('3687370');
+
+	expect(config('app.timezone'))->toBe('UTC')
+		->and(array_column($answer['paymentReportList'], 'at', 'reference'))->toBe([
+			'first' => '2026-10-24T22:30:00.100000+00:00',
+			'no-offset' => '2026-10-25T00:30:00.250000+02:00',
+			'same-1' => '2026-10-25T01:00:00.000000+02:00',
+			'same-2' => '2026-10-24T23:00:00.000000+00:00',
+			'same-3' => '2026-10-25T01:00:00.000000+02:00',
+			'summer' => '2026-10-25T02:40:00.000000+02:00',
+			'winter' => '2026-10-25T02:05:00.000000+01:00',
+			'blank' => null,
+			'unreadable' => null,
+			'none' => null,
+		])
+		// The tax authority's moment, not the one Moj-eRačun took the report at
+		->and($answer['paymentReportTimesAreReceipt'])->toBeFalse();
+});
+
+it('takes a date before the year 2000, such as .NET\'s empty one, for none, so the payment report is listed last without a moment and its answer is no earlier than those listed before it', function (string $empty) {
+	Http::fake([
+		'https://demo.moj-eracun.hr/apis/v2/queryOutbox' => Http::response([['ElectronicId' => 3687370, 'StatusId' => 40]]),
+		'https://demo.moj-eracun.hr/api/fiscalization/statusOutbox' => Http::response([['electronicId' => 3687370, 'messages' => [
+			['status' => 1, 'messageType' => 3, 'errorCode' => 'S007', 'errorCodeDescription' => 'OIB iz zahtjeva nije formalno ispravan', 'dateOfFiscalization' => '2026-12-28T10:00:00+01:00', 'fiscalizationRequestId' => 'refused'],
+			['status' => 0, 'messageType' => 3, 'dateOfFiscalization' => $empty, 'fiscalizationRequestId' => 'taken'],
+			// The first moment of 2000 is a moment
+			['status' => 1, 'messageType' => 3, 'dateOfFiscalization' => '2000-01-01T00:00:00', 'fiscalizationRequestId' => 'first'],
+		]]]),
+	]);
+
+	$answer = app(MojEracunClient::class)->status('3687370');
+
+	expect(array_column($answer['paymentReportList'], 'at', 'reference'))->toBe([
+		'first' => '2000-01-01T00:00:00.000000+01:00',
+		'refused' => '2026-12-28T10:00:00.000000+01:00',
+		'taken' => null,
+	])
+		->and($answer)->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 3]);
+})->with([
+	'.NET\'s empty date' => '0001-01-01T00:00:00',
+	'with fractions' => '0001-01-01T00:00:00.0000000',
+	'with an offset' => '0001-01-01T00:00:00+00:00',
+	'the last moment of 1999' => '1999-12-31T23:59:59',
+]);
+
+it('reads each payment report\'s own answer, taken, refused with the tax authority\'s reason or still waited for, with its identifier and never an amount, and lists no message of another kind', function () {
+	$message = fn (int $minute, array $fields) => ['messageType' => 3, 'dateOfFiscalization' => sprintf('2026-12-28T10:%02d:00+01:00', $minute), 'fiscalizationRequestId' => 'r' . $minute, ...$fields];
+	Http::fake([
+		'https://demo.moj-eracun.hr/apis/v2/queryOutbox' => Http::response([['ElectronicId' => 3687370, 'StatusId' => 40]]),
+		'https://demo.moj-eracun.hr/api/fiscalization/statusOutbox' => Http::response([['electronicId' => 3687370, 'messages' => [
+			$message(0, ['messageType' => 0, 'status' => 0]),
+			$message(1, ['status' => 0, 'fiscalizationRequestId' => ' 19b1e1fa ', 'paidAmount' => 167.0]),
+			$message(2, ['status' => 1, 'errorCode' => 'S007', 'errorCodeDescription' => 'OIB iz zahtjeva nije formalno ispravan', 'fiscalizationRequestId' => '  ']),
+			$message(3, ['status' => 1, 'fiscalizationRequestId' => null]),
+			$message(4, ['messageType' => 2, 'status' => '']),
+			$message(5, ['status' => '']),
+			$message(6, []),
+			$message(7, ['status' => 2]),
+			// Its keys written with a capital, as some of Moj-eRačun's answers write them
+			['MessageType' => 3, 'Status' => 0, 'DateOfFiscalization' => '2026-12-28T10:08:00+01:00', 'FiscalizationRequestId' => 'r8'],
+			// .NET's empty identifier names no report
+			$message(9, ['status' => 0, 'fiscalizationRequestId' => '00000000-0000-0000-0000-000000000000']),
+		]]]),
+	]);
+
+	$list = app(MojEracunClient::class)->status('3687370')['paymentReportList'];
+
+	expect(array_map(fn (array $report) => [$report['reference'], $report['status'], $report['error']], $list))->toBe([
+		['19b1e1fa', FiscalizationStatus::FISCALIZED, null],
+		[null, FiscalizationStatus::FAILED, 'S007 OIB iz zahtjeva nije formalno ispravan'],
+		// Refused with no reason given: none made up
+		[null, FiscalizationStatus::FAILED, null],
+		['r5', FiscalizationStatus::WAITING, null],
+		['r6', FiscalizationStatus::WAITING, null],
+		['r7', FiscalizationStatus::WAITING, null],
+		['r8', FiscalizationStatus::FISCALIZED, null],
+		[null, FiscalizationStatus::FISCALIZED, null],
+	])
+		->and(array_column($list, 'amount'))->toBe(array_fill(0, 8, null));
+});
+
+it('returns the identifier Moj-eRačun answers a payment report with, and none when it answers without one', function () {
+	Http::fake([
+		'https://demo.moj-eracun.hr/api/fiscalization/markPaid' => Http::sequence()
+			->push(['fiscalizationTimestamp' => '2026-10-22T16:48:35+02:00', 'encodedXml' => 'PD94bWw=', 'fiscalizationRequestId' => ' 19b1e1fa '])
+			->push(['FiscalizationRequestId' => '2c7d40be'])
+			->push(['fiscalizationTimestamp' => '2026-10-22T16:49:35+02:00', 'fiscalizationRequestId' => '  '])
+			->push(['fiscalizationTimestamp' => '2026-10-22T16:50:35+02:00'])
+			->push('', 200)
+			// .NET's empty identifier, which every report would share
+			->push(['fiscalizationTimestamp' => '2026-10-22T16:51:35+02:00', 'fiscalizationRequestId' => '00000000-0000-0000-0000-000000000000'])
+			->push(['fiscalizationRequestId' => '0'])
+			->push(['fiscalizationRequestId' => '000'])
+			->push(['fiscalizationRequestId' => '0-0'])
+			// One that only begins, or ends, with zeros is an identifier like any other
+			->push(['fiscalizationRequestId' => '00000000-0000-0000-0000-000000000001'])
+			->push(['fiscalizationRequestId' => '00100'])
+			->push(['fiscalizationRequestId' => '0a1b-0']),
+	]);
+	$client = app(MojEracunClient::class);
+
+	$returned = array_map(fn () => $client->reportPayment('3687370', '2026-10-22', 167.0), range(1, 12));
+
+	expect($returned)->toBe(['19b1e1fa', '2c7d40be', null, null, null, null, null, null, null, '00000000-0000-0000-0000-000000000001', '00100', '0a1b-0']);
 });
 
 it('reports a payment with the transfer method, and says the tax authority code when it refuses one', function () {

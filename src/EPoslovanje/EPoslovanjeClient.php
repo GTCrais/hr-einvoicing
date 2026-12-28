@@ -20,6 +20,7 @@ use Illuminate\Http\Client\HttpClientException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Http;
 use InvalidArgumentException;
 use RuntimeException;
@@ -91,6 +92,15 @@ class EPoslovanjeClient implements EInvoiceGateway, FiscalizesAgain, ListsBusine
 	 * 2026-10-24 and 2026-11-11; the createdOn of its history and of its eReporting requests alike)
 	 */
 	protected const string TIMEZONE = 'Europe/Zagreb';
+
+	/**
+	 * The first year a createdOn or a completedOn of an answer can name. One before it is an empty date written out, .NET's
+	 * 0001-01-01T00:00:00 above all, and is read as a blank one: a payment report of the year 1 would lie in no window of
+	 * time an app looks for its report in, so the app would not see it and would send the payment again, while one
+	 * without a moment is known for what it is; and a request completed in the year 1 is not completed, so it is still
+	 * waited for, never refused
+	 */
+	protected const int EARLIEST_YEAR = 2000;
 
 	/** The most outgoing documents one listing answers with */
 	protected const int PAGE_SIZE = 1000;
@@ -213,15 +223,15 @@ class EPoslovanjeClient implements EInvoiceGateway, FiscalizesAgain, ListsBusine
 		$retrying = $status === DocumentStatus::SENT && $deliveryFailed;
 
 		// Every payment report it took is an eReporting request of its own, answered or not
-		$paymentReports = collect((array) ($document['eReportingRequests'] ?? []))
-			->filter(fn ($request) => is_array($request) && (int) ($request['type'] ?? 0) === self::PAYMENT_REQUEST)
-			->count();
+		$paymentReportList = $this->paymentReportList($document);
 
 		return [
-			'status' => $status, 'fiscalization' => $fiscalization, 'error' => $rejectionReason ?? $deliveryError ?? $fiscalizationError, 'payment' => $payment, 'paymentError' => $paymentError, 'paymentReports' => $paymentReports, 'answersError' => null,
+			'status' => $status, 'fiscalization' => $fiscalization, 'error' => $rejectionReason ?? $deliveryError ?? $fiscalizationError, 'payment' => $payment, 'paymentError' => $paymentError, 'paymentReports' => count($paymentReportList), 'answersError' => null,
 			'rejectionReason' => $rejectionReason, 'fiscalizationError' => $fiscalizationError,
 			'deliveryRetriesUntil' => $retrying ? $this->retriesUntil($document)->toIso8601String() : null,
 			'accepted' => in_array((int) ($document['status'] ?? 0), self::ACCEPTED_CODES, true),
+			// createdOn is the moment ePoslovanje took the report, whenever the tax authority answers it
+			'paymentReportList' => $paymentReportList, 'paymentReportTimesAreReceipt' => true,
 		];
 	}
 
@@ -254,13 +264,19 @@ class EPoslovanjeClient implements EInvoiceGateway, FiscalizesAgain, ListsBusine
 			->all();
 	}
 
-	public function reportPayment(string $electronicId, string $paidOn, float $amount): void
+	/**
+	 * ePoslovanje takes the report without naming it: the identifier it gives the request (referenceId) is only in the
+	 * document's status answer, so there is none to return.
+	 */
+	public function reportPayment(string $electronicId, string $paidOn, float $amount): ?string
 	{
 		$this->call('post', '/api/v2/ereporting/paid/' . rawurlencode($electronicId), [
 			'paymentDate' => $paidOn,
 			'paidAmount' => round($amount, 2),
 			'paymentType' => self::PAYMENT_BY_TRANSFER,
 		], paymentReport: true);
+
+		return null;
 	}
 
 	public function fiscalizeAgain(string $electronicId): void
@@ -367,28 +383,83 @@ class EPoslovanjeClient implements EInvoiceGateway, FiscalizesAgain, ListsBusine
 	 */
 	protected function outcome(array $document, int $type, bool $anySuccess): array
 	{
-		$requests = collect((array) ($document['eReportingRequests'] ?? []))
-			->filter(fn ($request) => is_array($request) && (int) ($request['type'] ?? 0) === $type)
-			->sortBy(fn (array $request) => $this->instant($request['createdOn'] ?? null) ?? -INF)
-			->values();
-
+		$requests = $this->requestsOf($document, $type)->sortBy(fn (array $request) => $this->instant($request['createdOn'] ?? null) ?? -INF);
 		$latest = $requests->last();
 
 		if ($latest === null) {
 			return [null, null];
 		}
 
-		if (($latest['success'] ?? null) === true || ($anySuccess && $requests->contains(fn (array $request) => ($request['success'] ?? null) === true))) {
+		if ($anySuccess && $requests->contains(fn (array $request) => ($request['success'] ?? null) === true)) {
 			return [FiscalizationStatus::FISCALIZED, null];
 		}
 
-		$reason = trim(trim((string) ($latest['errorCode'] ?? '')) . ' ' . trim((string) ($latest['errorDescription'] ?? '')));
+		return $this->requestAnswer($latest);
+	}
 
-		if ($reason !== '' || (($latest['success'] ?? null) === false && filled($latest['completedOn'] ?? null))) {
+	/**
+	 * The tax authority's answer to one request, with its reason for a refusal: the one reading of a request, so that
+	 * the answer of the latest payment report and that report's own in the list never disagree. A request marked no success
+	 * and given no reason is refused only once it is completed (completedOn), and an empty date written out (moment()) is
+	 * no completion, as a blank one is none.
+	 *
+	 * @param  array<string, mixed>  $request
+	 * @return array{0: FiscalizationStatus, 1: ?string}
+	 */
+	protected function requestAnswer(array $request): array
+	{
+		if (($request['success'] ?? null) === true) {
+			return [FiscalizationStatus::FISCALIZED, null];
+		}
+
+		$reason = trim(trim((string) ($request['errorCode'] ?? '')) . ' ' . trim((string) ($request['errorDescription'] ?? '')));
+
+		if ($reason !== '' || (($request['success'] ?? null) === false && $this->moment($request['completedOn'] ?? null) !== null)) {
 			return [FiscalizationStatus::FAILED, $reason !== '' ? $reason : null];
 		}
 
 		return [FiscalizationStatus::WAITING, null];
+	}
+
+	/**
+	 * The payment reports ePoslovanje took of the document, each with the moment it took it (createdOn), the tax
+	 * authority's answer to it, ePoslovanje's identifier of it (referenceId) and its amount (paidAmount, null when it
+	 * names none that is a number): the oldest first, one that names no moment last, and those of the same moment in the
+	 * order listed. An identifier of zeros alone (.NET's empty 00000000-0000-0000-0000-000000000000) is none, as a blank one
+	 * is: an app tells a report by its identifier, and an empty one repeated on every report would name them all.
+	 *
+	 * @param  array<string, mixed>  $document
+	 * @return list<array{at: ?string, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>
+	 */
+	protected function paymentReportList(array $document): array
+	{
+		return $this->requestsOf($document, self::PAYMENT_REQUEST)
+			->sortBy(fn (array $request) => $this->instant($request['createdOn'] ?? null) ?? INF)
+			->map(function (array $request) {
+				[$status, $error] = $this->requestAnswer($request);
+				$reference = trim($this->answerText($request['referenceId'] ?? null));
+				$amount = $request['paidAmount'] ?? null;
+
+				return [
+					'at' => $this->moment($request['createdOn'] ?? null)?->format('Y-m-d\TH:i:s.uP'), 'status' => $status, 'error' => $error,
+					'reference' => trim($reference, '0-') !== '' ? $reference : null, 'amount' => is_numeric($amount) ? (float) $amount : null,
+				];
+			})
+			->values()
+			->all();
+	}
+
+	/**
+	 * The document's eReporting requests of one kind, in the order ePoslovanje lists them.
+	 *
+	 * @param  array<string, mixed>  $document
+	 * @return Collection<int, array<string, mixed>>
+	 */
+	protected function requestsOf(array $document, int $type): Collection
+	{
+		return collect((array) ($document['eReportingRequests'] ?? []))
+			->filter(fn ($request) => is_array($request) && (int) ($request['type'] ?? 0) === $type)
+			->values();
 	}
 
 	/**
@@ -435,24 +506,35 @@ class EPoslovanjeClient implements EInvoiceGateway, FiscalizesAgain, ListsBusine
 	}
 
 	/**
-	 * The moment a date of an answer names, to the microsecond, for ordering the entries of one answer: by its offset
-	 * when it carries one, else in Croatian time (TIMEZONE), as ePoslovanje writes createdOn, so dates written with
-	 * different offsets, or with and without one, order right whatever time zone the app runs in, where their text
-	 * would not (on the night summer time ends, 02:05+01:00 comes 25 minutes after 02:40+02:00); null when it names
-	 * none that can be read. Two dates written without an offset in the hour that night repeats name no moment apart,
-	 * and keep the order of their text.
+	 * The moment a date of an answer names (moment()) as a number, to the microsecond, for ordering the entries of one
+	 * answer, so that dates written with different offsets, or with and without one, order right whatever time zone the
+	 * app runs in, where their text would not (on the night summer time ends, 02:05+01:00 comes 25 minutes after
+	 * 02:40+02:00); null when it names none that can be read. Two dates written without an offset in the hour that night
+	 * repeats name no moment apart, and keep the order of their text.
 	 */
 	protected function instant(mixed $date): ?float
+	{
+		return $this->moment($date)?->getPreciseTimestamp();
+	}
+
+	/**
+	 * The moment a date of an answer names: by its offset when it carries one, else in Croatian time (TIMEZONE), as
+	 * ePoslovanje writes createdOn and completedOn; null when it names none that can be read, or an empty one (before
+	 * EARLIEST_YEAR).
+	 */
+	protected function moment(mixed $date): ?CarbonImmutable
 	{
 		if (!is_string($date) || trim($date) === '') {
 			return null;
 		}
 
 		try {
-			return CarbonImmutable::parse($date, self::TIMEZONE)->getPreciseTimestamp();
+			$moment = CarbonImmutable::parse($date, self::TIMEZONE);
 		} catch (InvalidArgumentException) {
 			return null;
 		}
+
+		return $moment->year >= self::EARLIEST_YEAR ? $moment : null;
 	}
 
 	/**

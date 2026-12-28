@@ -279,12 +279,14 @@ it('reads the document standing and the tax authority answer off the status answ
 	$client = app(EPoslovanjeClient::class);
 
 	// The reason to keep is the tax authority's for any but a rejected document, which it is kept apart for too
-	$answer = fn (DocumentStatus $status, ?FiscalizationStatus $fiscalization, ?string $error, ?FiscalizationStatus $payment = null, ?string $paymentError = null, int $paymentReports = 0) => [...compact('status', 'fiscalization', 'error', 'payment', 'paymentError', 'paymentReports'), 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => $error, 'deliveryRetriesUntil' => null, 'accepted' => false];
+	$answer = fn (DocumentStatus $status, ?FiscalizationStatus $fiscalization, ?string $error, ?FiscalizationStatus $payment = null, ?string $paymentError = null, int $paymentReports = 0, array $paymentReportList = []) => [...compact('status', 'fiscalization', 'error', 'payment', 'paymentError', 'paymentReports'), 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => $error, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => $paymentReportList, 'paymentReportTimesAreReceipt' => true];
 	$rejected = fn (?FiscalizationStatus $fiscalization, string $reason, ?string $fiscalizationError = null) => [...$answer(DocumentStatus::REJECTED, $fiscalization, $reason), 'rejectionReason' => $reason, 'fiscalizationError' => $fiscalizationError, 'deliveryRetriesUntil' => null, 'accepted' => false];
 
 	expect($client->status('1'))->toBe($answer(DocumentStatus::DELIVERED, FiscalizationStatus::FISCALIZED, null))
 		// A fiscalization taken stays taken, a refused duplicate after it changes nothing; the payment report is apart
-		->and($client->status('2'))->toBe($answer(DocumentStatus::SENT, FiscalizationStatus::FISCALIZED, null, FiscalizationStatus::FISCALIZED, paymentReports: 1))
+		->and($client->status('2'))->toBe($answer(DocumentStatus::SENT, FiscalizationStatus::FISCALIZED, null, FiscalizationStatus::FISCALIZED, paymentReports: 1, paymentReportList: [
+			['at' => '2026-10-24T13:00:00.000000+02:00', 'status' => FiscalizationStatus::FISCALIZED, 'error' => null, 'reference' => null, 'amount' => null],
+		]))
 		->and($client->status('3'))->toBe($answer(DocumentStatus::SENT, FiscalizationStatus::WAITING, null))
 		->and($client->status('4'))->toBe($answer(DocumentStatus::SENT, null, null))
 		->and($client->status('5'))->toBe($rejected(FiscalizationStatus::FISCALIZED, 'Odbijen jer iznos nije ispravan'))
@@ -298,7 +300,9 @@ it('reads the document standing and the tax authority answer off the status answ
 		->and($client->status('229872'))->toBe($answer(DocumentStatus::DELIVERED, FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka'))
 		// No reason given: none made up, the app words it
 		->and($client->status('10'))->toBe($answer(DocumentStatus::DELIVERED, FiscalizationStatus::FAILED, null))
-		->and($client->status('11'))->toBe($answer(DocumentStatus::DELIVERED, FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka', FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 1));
+		->and($client->status('11'))->toBe($answer(DocumentStatus::DELIVERED, FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka', FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 1, [
+			['at' => '2026-10-24T20:18:19.100000+02:00', 'status' => FiscalizationStatus::FAILED, 'error' => 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 'reference' => null, 'amount' => null],
+		]));
 });
 
 it('reports a payment by bank transfer, and says the reason when the intermediary refuses one', function () {
@@ -309,7 +313,8 @@ it('reports a payment by bank transfer, and says the reason when the intermediar
 	]);
 	$client = app(EPoslovanjeClient::class);
 
-	$client->reportPayment('12345', '2026-10-22', 167.0);
+	// ePoslovanje's answer names no identifier of the report, so there is none to return
+	expect($client->reportPayment('12345', '2026-10-22', 167.0))->toBeNull();
 
 	Http::assertSent(fn (Request $request) => $request->url() === 'https://test.eposlovanje.hr/api/v2/ereporting/paid/12345'
 		&& $request->data() === ['paymentDate' => '2026-10-22', 'paidAmount' => 167.0, 'paymentType' => 1]);
@@ -528,11 +533,15 @@ it('tries a failed delivery again for a week from when ePoslovanje took the docu
 	Http::fake([
 		'https://test.eposlovanje.hr/api/v2/document/status/1' => $failed(1, '2026-10-28T09:00:00+01:00'),
 		'https://test.eposlovanje.hr/api/v2/document/status/2' => $failed(2, '2026-10-22T09:00:00+02:00'),
+		'https://test.eposlovanje.hr/api/v2/document/status/3' => $failed(3, '0001-01-01T00:00:00'),
 		'https://test.eposlovanje.hr/api/v2/document/outgoing*' => Http::sequence()
 			->push([['id' => 2, 'documentId' => '7/P1/1', 'issuedOn' => '2026-10-22T09:00:00', 'insertedOn' => '2026-10-22T09:00:00+02:00', 'status' => 9]])
 			->push([]),
 	]);
 	$client = app(EPoslovanjeClient::class);
+
+	// A date before the year 2000 is read as it is written here, not as a blank one: long past its week
+	expect($client->status('3'))->toMatchArray(['status' => DocumentStatus::UNDELIVERED, 'deliveryRetriesUntil' => null]);
 
 	// Two days in: on its way still, tried until the end of the seventh day after ePoslovanje took it
 	expect($client->status('1'))->toMatchArray(['status' => DocumentStatus::SENT, 'error' => null, 'fiscalization' => null, 'deliveryRetriesUntil' => '2026-11-04T23:59:59+01:00'])
@@ -646,6 +655,164 @@ it('takes the latest payment report and failed delivery by the moment each was m
 		->and($client->status('1'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 2])
 		->and($client->status('2'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 2])
 		->and($client->status('3'))->toMatchArray(['status' => DocumentStatus::SENT, 'error' => 'Primatelj nema poslovnu jedinicu 1200']);
+});
+
+it('lists a payment report with the moment ePoslovanje took it, its answer, its identifier and its amount, as the test server answered one on 2026-12-28', function () {
+	Http::fake([
+		// The test server's answer to a report of 13:22:52 that day, Croatian time, its identifier made up here
+		'https://test.eposlovanje.hr/api/v2/document/status/1' => Http::response('{"id":1,"status":4,"eReportingRequests":[{"type":4,"createdOn":"2026-12-28T13:22:52.898","success":true,"completedOn":"2026-12-28T13:22:53.148","referenceId":"3f0c1d2e-0000-4000-8000-000000000001","paymentDate":"2026-12-28","paidAmount":120,"paymentType":1}]}'),
+	]);
+
+	$answer = app(EPoslovanjeClient::class)->status('1');
+
+	expect($answer['paymentReportList'])->toBe([
+		['at' => '2026-12-28T13:22:52.898000+01:00', 'status' => FiscalizationStatus::FISCALIZED, 'error' => null, 'reference' => '3f0c1d2e-0000-4000-8000-000000000001', 'amount' => 120.0],
+	])
+		->and($answer['paymentReportTimesAreReceipt'])->toBeTrue()
+		->and($answer)->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 1]);
+});
+
+it('lists the payment reports oldest first by the moment each was made, never by the listing or the text of the date, one without an offset in Croatian time and those without a moment last', function () {
+	$report = fn (string $reference, ?string $createdOn) => ['type' => 4, 'createdOn' => $createdOn, 'success' => true, 'referenceId' => $reference];
+	Http::fake([
+		'https://test.eposlovanje.hr/api/v2/document/status/1' => Http::response(['id' => 1, 'status' => 4, 'eReportingRequests' => [
+			$report('blank', ''),
+			// 25 minutes after the one of 02:40 summer time, the night summer time ends
+			$report('winter', '2026-10-25T02:05:00+01:00'),
+			$report('summer', '2026-10-25T02:40:00+02:00'),
+			// The same moment three ways, as listed
+			$report('same-1', '2026-10-25T01:00:00+02:00'),
+			$report('same-2', '2026-10-24T23:00:00Z'),
+			$report('same-3', '2026-10-25T01:00:00'),
+			// Half an hour before those in Croatian time, an hour and a half after them if read in the app's UTC
+			$report('no-offset', '2026-10-25T00:30:00.25'),
+			// 150 milliseconds before it
+			$report('first', '2026-10-24T22:30:00.1Z'),
+			$report('unreadable', 'nije vrijeme'),
+			$report('none', null),
+		]]),
+	]);
+
+	$list = app(EPoslovanjeClient::class)->status('1')['paymentReportList'];
+
+	expect(config('app.timezone'))->toBe('UTC')
+		->and(array_column($list, 'at', 'reference'))->toBe([
+			'first' => '2026-10-24T22:30:00.100000+00:00',
+			'no-offset' => '2026-10-25T00:30:00.250000+02:00',
+			'same-1' => '2026-10-25T01:00:00.000000+02:00',
+			'same-2' => '2026-10-24T23:00:00.000000+00:00',
+			'same-3' => '2026-10-25T01:00:00.000000+02:00',
+			'summer' => '2026-10-25T02:40:00.000000+02:00',
+			'winter' => '2026-10-25T02:05:00.000000+01:00',
+			'blank' => null,
+			'unreadable' => null,
+			'none' => null,
+		]);
+});
+
+it('takes a date before the year 2000, such as .NET\'s empty one, for none, so the payment report is listed last without a moment', function (string $empty) {
+	Http::fake([
+		'https://test.eposlovanje.hr/api/v2/document/status/1' => Http::response(['id' => 1, 'status' => 4, 'eReportingRequests' => [
+			['type' => 4, 'createdOn' => $empty, 'success' => true, 'referenceId' => 'taken'],
+			['type' => 4, 'createdOn' => '2026-12-28T10:00:00', 'success' => false, 'completedOn' => '2026-12-28T10:00:01', 'referenceId' => 'refused'],
+			// The first moment of 2000 is a moment
+			['type' => 4, 'createdOn' => '2000-01-01T00:00:00', 'success' => true, 'referenceId' => 'first'],
+		]]),
+	]);
+
+	$answer = app(EPoslovanjeClient::class)->status('1');
+
+	expect(array_column($answer['paymentReportList'], 'at', 'reference'))->toBe([
+		'first' => '2000-01-01T00:00:00.000000+01:00',
+		'refused' => '2026-12-28T10:00:00.000000+01:00',
+		'taken' => null,
+	])
+		// The latest by its moment, one without a moment counting as the earliest here
+		->and($answer)->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentReports' => 3]);
+})->with([
+	'.NET\'s empty date' => '0001-01-01T00:00:00',
+	'with fractions' => '0001-01-01T00:00:00.0000000',
+	'with an offset' => '0001-01-01T00:00:00+00:00',
+	'the last moment of 1999' => '1999-12-31T23:59:59',
+]);
+
+it('reads each payment report\'s own answer, taken, refused with the tax authority\'s reason or still waited for, the latest of them the payment\'s, and lists no request of another kind', function () {
+	$request = fn (int $minute, array $fields) => ['type' => 4, 'createdOn' => sprintf('2026-12-28T10:%02d:00', $minute), 'referenceId' => 'r' . $minute, ...$fields];
+	Http::fake([
+		'https://test.eposlovanje.hr/api/v2/document/status/1' => Http::response(['id' => 1, 'status' => 4, 'eReportingRequests' => [
+			$request(0, ['type' => 1, 'success' => true, 'completedOn' => '2026-12-28T10:00:01']),
+			$request(1, ['success' => true, 'completedOn' => '2026-12-28T10:01:01']),
+			$request(2, ['success' => false, 'completedOn' => '2026-12-28T10:02:01']),
+			$request(3, ['success' => false]),
+			$request(4, []),
+			$request(5, ['type' => 2, 'success' => true]),
+			$request(6, ['success' => false, 'errorCode' => 'S006', 'errorDescription' => 'Pristupna točka nije ovlaštena za dostavu podataka', 'completedOn' => '2026-12-28T10:06:01']),
+		]]),
+	]);
+
+	$answer = app(EPoslovanjeClient::class)->status('1');
+
+	expect(array_map(fn (array $report) => [$report['reference'], $report['status'], $report['error']], $answer['paymentReportList']))->toBe([
+		['r1', FiscalizationStatus::FISCALIZED, null],
+		// Refused with no reason given: none made up
+		['r2', FiscalizationStatus::FAILED, null],
+		// Neither completed nor given a reason, so not answered yet
+		['r3', FiscalizationStatus::WAITING, null],
+		['r4', FiscalizationStatus::WAITING, null],
+		['r6', FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka'],
+	])
+		->and($answer)->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 'paymentReports' => 5]);
+});
+
+it('takes a request marked no success for waiting while its completedOn is no real date, and for refused once it is completed or gives a reason', function (string $completedOn, FiscalizationStatus $answer, array $reason = []) {
+	Http::fake([
+		'https://test.eposlovanje.hr/api/v2/document/status/1' => Http::response(['id' => 1, 'status' => 4, 'eReportingRequests' => [
+			['type' => 4, 'createdOn' => '2026-12-28T13:22:52.898', 'success' => false, 'completedOn' => $completedOn, ...$reason],
+		]]),
+	]);
+	$error = $reason === [] ? null : 'S006 Pristupna točka nije ovlaštena za dostavu podataka';
+
+	$status = app(EPoslovanjeClient::class)->status('1');
+
+	expect($status)->toMatchArray(['payment' => $answer, 'paymentError' => $error])
+		->and($status['paymentReportList'][0])->toMatchArray(['at' => '2026-12-28T13:22:52.898000+01:00', 'status' => $answer, 'error' => $error]);
+})->with([
+	'.NET\'s empty date' => ['0001-01-01T00:00:00', FiscalizationStatus::WAITING],
+	'the last second before 2000' => ['1999-12-31T23:59:59', FiscalizationStatus::WAITING],
+	'a word' => ['nepoznato', FiscalizationStatus::WAITING],
+	'the first second of 2000' => ['2000-01-01T00:00:00', FiscalizationStatus::FAILED],
+	'a moment' => ['2026-12-28T13:22:53.148', FiscalizationStatus::FAILED],
+	'.NET\'s empty date, with a reason' => ['0001-01-01T00:00:00', FiscalizationStatus::FAILED, ['errorCode' => 'S006', 'errorDescription' => 'Pristupna točka nije ovlaštena za dostavu podataka']],
+	'a blank one, with a reason' => ['', FiscalizationStatus::FAILED, ['errorCode' => 'S006', 'errorDescription' => 'Pristupna točka nije ovlaštena za dostavu podataka']],
+]);
+
+it('takes a payment report\'s blank identifier for none, and an amount that is missing or no number for unknown, never for zero', function () {
+	$report = fn (int $minute, array $fields) => ['type' => 4, 'createdOn' => sprintf('2026-12-28T10:%02d:00', $minute), 'success' => true, ...$fields];
+	Http::fake([
+		'https://test.eposlovanje.hr/api/v2/document/status/1' => Http::response(['id' => 1, 'status' => 4, 'eReportingRequests' => [
+			$report(1, ['referenceId' => ' af2cd-1234 ', 'paidAmount' => 167.5]),
+			// A payment taken back
+			$report(2, ['referenceId' => '  ', 'paidAmount' => '-167.50']),
+			$report(3, ['referenceId' => null, 'paidAmount' => null]),
+			$report(4, ['paidAmount' => 'nepoznato']),
+			$report(5, ['paidAmount' => '']),
+			$report(6, []),
+			// .NET's empty identifier, which every report would share
+			$report(7, ['referenceId' => '00000000-0000-0000-0000-000000000000', 'paidAmount' => 0]),
+			$report(8, ['referenceId' => '0']),
+			$report(9, ['referenceId' => '000']),
+			$report(10, ['referenceId' => '0-0']),
+			// One that only begins, or ends, with zeros is an identifier like any other
+			$report(11, ['referenceId' => '00000000-0000-0000-0000-000000000001']),
+			$report(12, ['referenceId' => '00100']),
+			$report(13, ['referenceId' => '0a1b-0']),
+		]]),
+	]);
+
+	$list = app(EPoslovanjeClient::class)->status('1')['paymentReportList'];
+
+	expect(array_column($list, 'reference'))->toBe(['af2cd-1234', null, null, null, null, null, null, null, null, null, '00000000-0000-0000-0000-000000000001', '00100', '0a1b-0'])
+		->and(array_column($list, 'amount'))->toBe([167.5, -167.5, null, null, null, null, 0.0, null, null, null, null, null, null]);
 });
 
 it('takes a document the buyer approved or paid for accepted, after which no rejection comes, and the buyer\'s rejection with its note', function () {

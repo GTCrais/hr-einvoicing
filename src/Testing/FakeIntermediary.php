@@ -53,9 +53,9 @@ class FakeIntermediary implements EInvoiceGateway
 		return $this->call(fn () => $this->fake->status($electronicId));
 	}
 
-	public function reportPayment(string $electronicId, string $paidOn, float $amount): void
+	public function reportPayment(string $electronicId, string $paidOn, float $amount): ?string
 	{
-		$this->call(fn () => $this->fake->reportPayment($electronicId, $paidOn, $amount));
+		return $this->call(fn () => $this->fake->reportPayment($electronicId, $paidOn, $amount));
 	}
 
 	public function ping(): void

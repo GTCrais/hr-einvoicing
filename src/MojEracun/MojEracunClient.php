@@ -73,6 +73,16 @@ class MojEracunClient implements EInvoiceGateway
 	 */
 	protected const string TIMEZONE = 'Europe/Zagreb';
 
+	/**
+	 * The first year the dateOfFiscalization of an answer can name. One before it is an empty date written out, .NET's
+	 * 0001-01-01T00:00:00 above all, and is read as a blank one: a payment report of the year 1 would lie in no window of
+	 * time an app looks for its report in, so the app would not see it and would send the payment again, while one
+	 * without a moment is known for what it is. Not so the outbox's Issued: sentDocument() holds it as it is written
+	 * against the day of issue asked for (issuedOn()), so a document with a blank one is found whatever the day, and one of
+	 * the year 1 only when no day is asked for
+	 */
+	protected const int EARLIEST_YEAR = 2000;
+
 	public function __construct(
 		protected AccountProvider $accounts,
 		protected string $environment = 'demo',
@@ -160,6 +170,7 @@ class MojEracunClient implements EInvoiceGateway
 			return [
 				'status' => DocumentStatus::REFUSED, 'fiscalization' => null, 'error' => trim((string) ($this->value($document, 'StatusName') ?? '')) ?: null, 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null,
 				'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false,
+				'paymentReportList' => [], 'paymentReportTimesAreReceipt' => false,
 			];
 		}
 
@@ -178,16 +189,16 @@ class MojEracunClient implements EInvoiceGateway
 		[$fiscalization, $error] = $this->latestAnswer($messages, self::FISCALIZATION_MESSAGE_TYPES, anySuccess: true);
 		[$payment, $paymentError] = $this->latestAnswer($messages, [self::PAYMENT_MESSAGE_TYPE]);
 
-		// Every payment report it took has a message of its own, answered or not
-		$paymentReports = $answersError === null
-			? collect($messages)->filter(fn (array $message) => (int) $this->value($message, 'messageType') === self::PAYMENT_MESSAGE_TYPE)->count()
-			: null;
+		// Every payment report it took has a message of its own, answered or not; unknown, never none, while the answers are
+		$paymentReportList = $answersError === null ? $this->paymentReportList($messages) : null;
 
 		$verdict = $this->buyerVerdict($electronicId, $status, $messages);
 
 		return [
-			'status' => $verdict['rejected'] ? DocumentStatus::REJECTED : $status, 'fiscalization' => $fiscalization, 'error' => $verdict['reason'] ?? $error, 'payment' => $payment, 'paymentError' => $paymentError, 'paymentReports' => $paymentReports, 'answersError' => $answersError,
+			'status' => $verdict['rejected'] ? DocumentStatus::REJECTED : $status, 'fiscalization' => $fiscalization, 'error' => $verdict['reason'] ?? $error, 'payment' => $payment, 'paymentError' => $paymentError, 'paymentReports' => $paymentReportList === null ? null : count($paymentReportList), 'answersError' => $answersError,
 			'rejectionReason' => $verdict['reason'], 'fiscalizationError' => $error, 'deliveryRetriesUntil' => null, 'accepted' => $verdict['accepted'],
+			// dateOfFiscalization is "when the action was fiscalized", the tax authority's moment, not the report's
+			'paymentReportList' => $paymentReportList, 'paymentReportTimesAreReceipt' => false,
 		];
 	}
 
@@ -233,14 +244,21 @@ class MojEracunClient implements EInvoiceGateway
 		];
 	}
 
-	public function reportPayment(string $electronicId, string $paidOn, float $amount): void
+	/**
+	 * Returns the identifier markPaid answers a report it took with (fiscalizationRequestId; its other fields are
+	 * fiscalizationTimestamp and encodedXml), null when it answers without one. Every message of the document's answers
+	 * carries an identifier under the same name; whether a report's is this very one is not known yet.
+	 */
+	public function reportPayment(string $electronicId, string $paidOn, float $amount): ?string
 	{
-		$this->post('/api/fiscalization/markPaid', [
+		$answer = $this->post('/api/fiscalization/markPaid', [
 			'electronicId' => (int) $electronicId,
 			'paymentDate' => $paidOn,
 			'paymentAmount' => round($amount, 2),
 			'paymentMethod' => 'T',
 		], paymentReport: true);
+
+		return $this->requestId($answer);
 	}
 
 	public function ping(): void
@@ -381,7 +399,19 @@ class MojEracunClient implements EInvoiceGateway
 			return [FiscalizationStatus::FISCALIZED, null];
 		}
 
-		$status = $this->value($latest, 'status');
+		return $this->messageAnswer($latest);
+	}
+
+	/**
+	 * The tax authority's answer in one message, with its reason for a refusal: the one reading of a message, so that the
+	 * latest answer and the same message's in the list of the payment reports never disagree.
+	 *
+	 * @param  array<string, mixed>  $message
+	 * @return array{0: FiscalizationStatus, 1: ?string}
+	 */
+	protected function messageAnswer(array $message): array
+	{
+		$status = $this->value($message, 'status');
 
 		// A message the tax authority has not answered yet carries no status
 		if (blank($status)) {
@@ -390,27 +420,81 @@ class MojEracunClient implements EInvoiceGateway
 
 		return match ((int) $status) {
 			0 => [FiscalizationStatus::FISCALIZED, null],
-			1 => [FiscalizationStatus::FAILED, $this->messageError($latest)],
+			1 => [FiscalizationStatus::FAILED, $this->messageError($message)],
 			default => [FiscalizationStatus::WAITING, null],
 		};
 	}
 
 	/**
-	 * The moment a date of an answer names, as a Unix timestamp, whatever offset it is written with, and in Croatian time
-	 * when it is written without one (TIMEZONE), so that dates with and without an offset in one answer order right
-	 * whatever time zone the app runs in; null when it names none that can be read.
+	 * The payment reports Moj-eRačun took of the document, each with the moment its message names (dateOfFiscalization,
+	 * "when the action was fiscalized", so the tax authority's moment and blank where there is none), the tax authority's
+	 * answer to it and Moj-eRačun's identifier of it (fiscalizationRequestId); no message says the amount. The oldest first
+	 * by that moment, its fractions of a second included, one that names none last, and those of the same moment in the
+	 * order listed.
+	 *
+	 * @param  list<array<string, mixed>>  $messages
+	 * @return list<array{at: ?string, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>
+	 */
+	protected function paymentReportList(array $messages): array
+	{
+		return collect($messages)
+			->filter(fn (array $message) => (int) $this->value($message, 'messageType') === self::PAYMENT_MESSAGE_TYPE)
+			->sortBy(fn (array $message) => $this->moment($this->value($message, 'dateOfFiscalization'))?->getPreciseTimestamp() ?? INF)
+			->map(function (array $message) {
+				[$status, $error] = $this->messageAnswer($message);
+
+				return [
+					'at' => $this->moment($this->value($message, 'dateOfFiscalization'))?->format('Y-m-d\TH:i:s.uP'), 'status' => $status, 'error' => $error,
+					'reference' => $this->requestId($message), 'amount' => null,
+				];
+			})
+			->values()
+			->all();
+	}
+
+	/**
+	 * Moj-eRačun's identifier of a request to the tax authority (fiscalizationRequestId), as markPaid answers it and as a
+	 * message carries it; null when it is blank or missing, or an empty one written out, of zeros alone (.NET's
+	 * 00000000-0000-0000-0000-000000000000): an app tells a report by its identifier, and an empty one repeated on every
+	 * report would name them all.
+	 *
+	 * @param  array<int|string, mixed>  $answer
+	 */
+	protected function requestId(array $answer): ?string
+	{
+		$identifier = $this->value($answer, 'fiscalizationRequestId');
+		$identifier = is_scalar($identifier) ? trim((string) $identifier) : '';
+
+		return trim($identifier, '0-') !== '' ? $identifier : null;
+	}
+
+	/**
+	 * The moment a date of an answer names, as a Unix timestamp in whole seconds, for finding the latest answer: moment()
+	 * without its fractions, so that answers of the same second go by the order they are listed in.
 	 */
 	protected function instant(mixed $date): ?int
+	{
+		return $this->moment($date)?->getTimestamp();
+	}
+
+	/**
+	 * The moment a date of an answer names, whatever offset it is written with, and in Croatian time when it is written
+	 * without one (TIMEZONE), so that dates with and without an offset in one answer order right whatever time zone the
+	 * app runs in; null when it names none that can be read, or an empty one (before EARLIEST_YEAR).
+	 */
+	protected function moment(mixed $date): ?CarbonImmutable
 	{
 		if (!is_string($date) || trim($date) === '') {
 			return null;
 		}
 
 		try {
-			return CarbonImmutable::parse($date, self::TIMEZONE)->getTimestamp();
+			$moment = CarbonImmutable::parse($date, self::TIMEZONE);
 		} catch (InvalidArgumentException) {
 			return null;
 		}
+
+		return $moment->year >= self::EARLIEST_YEAR ? $moment : null;
 	}
 
 	/**

@@ -93,8 +93,8 @@ try {
 | `ready(): bool` | Whether the account is complete |
 | `send(string $xml): array` | Sends the document; returns `electronicId` and its `DocumentStatus`. A document whose number the intermediary holds already for the year (ePoslovanje's "already exists", Moj-eRačun's "already exists with EID=…") is refused with an `EInvoiceRefusedException`, as a document breaking the rules is; an app that sent it minutes after a try whose answer was lost looks it up instead |
 | `sentDocument(string $number, DateTimeInterface $since, ?string $issueDate = null): ?array` | Finds a document sent since then by its number, for a send whose answer was lost; numbers start again every year, so pass the day of issue (`cbc:IssueDate`, Y-m-d) to tell one year's document from the next. Moj-eRačun is asked for that number of that year alone (its `InvoiceNumber` and `InvoiceYear` filters), so the answer is never a page of the outbox the document may be missing from |
-| `status(string $electronicId): array` | The document's `DocumentStatus`; the tax authority's answer about it, `fiscalization` (a `FiscalizationStatus`, or null while the intermediary has said nothing) with its reason in `fiscalizationError`; and its answer to the latest payment report, `payment` with `paymentError`; and `paymentReports`, how many payment reports the intermediary holds of the document (every one it took, those the tax authority refused included), which tells an app that reports more than one payment of a document (one taken back with a negative report, then reported again) whether a report whose answer was lost reached it. `error` is the reason to keep for the standing: for a `REJECTED` document why the buyer rejected it, when it said (`rejectionReason`), for an `UNDELIVERED` one the reason the intermediary gives for the failed delivery, when it gives one (ePoslovanje: the note beside the status in the document's history, promised 2026-11-02), and the same while it still retries the delivery (`deliveryRetriesUntil`), for a `REFUSED` one the intermediary's reason, else the tax authority's (`fiscalizationError`). `deliveryRetriesUntil` (an ISO 8601 moment, or null) is set while the intermediary still retries a delivery that failed, the document staying `SENT`; `accepted` is true once the buyer approved or paid the document, after which no rejection comes. The reasons are null where the intermediary gave none. When the standing is known but the tax authority's answers cannot be read (Moj-eRačun reads them with a second call), `answersError` says why and `fiscalization`, `payment`, their reasons and `paymentReports` are unknown rather than none; take a null `payment` for a report never made only when `answersError` is null |
-| `reportPayment(string $electronicId, string $paidOn, float $amount): void` | Reports a payment by bank transfer to the tax authority. Moj-eRačun answers with the tax authority's word at once, ePoslovanje queues the report and the answer comes later in `status()`'s `payment`. A report either refuses on the spot (HTTP 400 or 422: the tax authority's refusal passed on, a report it cannot take) is thrown as a `PaymentReportRefusedException`, for the app to word as a refusal; a refusal of the account (Moj-eRačun refusing a field of the account, such as the password or the software identifier; ePoslovanje refusing the key, the funds or an account not active, weighed as for a send) and a failure of the line or of the service stay a plain `RuntimeException` |
+| `status(string $electronicId): array` | The document's `DocumentStatus`; the tax authority's answer about it, `fiscalization` (a `FiscalizationStatus`, or null while the intermediary has said nothing) with its reason in `fiscalizationError`; and its answer to the latest payment report, `payment` with `paymentError`; and `paymentReports`, how many payment reports the intermediary holds of the document (every one it took, those the tax authority refused included), which tells an app that reports more than one payment of a document (one taken back with a negative report, then reported again) whether a report whose answer was lost reached it. `paymentReportList` gives those reports one by one, so the app knows which of them an answer belongs to, and `paymentReportTimesAreReceipt` what their moments are (see [The payment reports, one by one](#the-payment-reports-one-by-one)). `error` is the reason to keep for the standing: for a `REJECTED` document why the buyer rejected it, when it said (`rejectionReason`), for an `UNDELIVERED` one the reason the intermediary gives for the failed delivery, when it gives one (ePoslovanje: the note beside the status in the document's history, promised 2026-11-02), and the same while it still retries the delivery (`deliveryRetriesUntil`), for a `REFUSED` one the intermediary's reason, else the tax authority's (`fiscalizationError`). `deliveryRetriesUntil` (an ISO 8601 moment, or null) is set while the intermediary still retries a delivery that failed, the document staying `SENT`; `accepted` is true once the buyer approved or paid the document, after which no rejection comes. The reasons are null where the intermediary gave none. When the standing is known but the tax authority's answers cannot be read (Moj-eRačun reads them with a second call), `answersError` says why and `fiscalization`, `payment`, their reasons, `paymentReports` and `paymentReportList` are unknown (null) rather than none; take a null `payment` for a report never made only when `answersError` is null |
+| `reportPayment(string $electronicId, string $paidOn, float $amount): ?string` | Reports a payment by bank transfer to the tax authority. Moj-eRačun answers with the tax authority's word at once, ePoslovanje queues the report and the answer comes later in `status()`'s `payment`. Returns the intermediary's identifier of the report where its answer gives one (Moj-eRačun's `fiscalizationRequestId`), null otherwise (ePoslovanje's answer names none; `status()` lists it). A report either refuses on the spot (HTTP 400 or 422: the tax authority's refusal passed on, a report it cannot take) is thrown as a `PaymentReportRefusedException`, for the app to word as a refusal; a refusal of the account (Moj-eRačun refusing a field of the account, such as the password or the software identifier; ePoslovanje refusing the key, the funds or an account not active, weighed as for a send) and a failure of the line or of the service stay a plain `RuntimeException` |
 | `ping(): void` | Tests the connection with the account, and on ePoslovanje that the account fiscalizes its outgoing documents itself; throws `EInvoiceUnavailableException` when the service itself is down (no answer, an answer cut off on its way, or a server error), to the ping or to the call that checks the account after it, so the account could not be tried; a refusal of the account is a `RuntimeException` |
 
 A gateway that also implements `Contracts\FiscalizesAgain` (ePoslovanje, and the fake as ePoslovanje or under its own name) takes `fiscalizeAgain($electronicId)`:
@@ -144,6 +144,46 @@ delivered one until it is `accepted` or as long as you choose.
 ePoslovanje a fiscalization counts as taken only when it is marked a success (it marks a refused one completed too). On
 either intermediary a fiscalization once taken stays taken whatever a later request of the same document says (a
 duplicate refused), while a payment report's answer is the latest one.
+
+### The payment reports, one by one
+
+An app that reports a payment, takes it back with a negative report and reports it again has several reports of one
+document at the intermediary, and `payment` tells only the latest one's answer. `status()`'s `paymentReportList` gives
+them all, the oldest first by the moment each names (to the microsecond), those that name none last, those of one moment
+in the order the intermediary lists them:
+
+| Key | What it is |
+| --- | --- |
+| `at` | The report's moment, written `Y-m-d\TH:i:s.uP` with the offset the intermediary's date carries, else in Croatian time; null when it gives none, or none that can be read |
+| `status` | The tax authority's answer to that one report, a `FiscalizationStatus`: `FISCALIZED`, `FAILED` or `WAITING` |
+| `error` | The tax authority's reason when it refused the report, null otherwise or where it gave none |
+| `reference` | The intermediary's identifier of the report (ePoslovanje's `referenceId`, Moj-eRačun's `fiscalizationRequestId`), null when blank or of zeros alone (.NET's empty `00000000-0000-0000-0000-000000000000`) |
+| `amount` | The amount reported (ePoslovanje's `paidAmount`), null where the intermediary gives none that is a number, as Moj-eRačun never does; never 0.0 for an amount unknown |
+
+The list is empty while the intermediary holds no payment report (and for a Moj-eRačun document in 50, which no report of
+exists), and null, unknown rather than none, when `answersError` is set.
+
+A date before the year 2000, above all .NET's empty `0001-01-01T00:00:00`, names no moment either: it is read as a blank
+one, `at` null and the report listed last. (Not so the dates of the document itself, which are read as they are written:
+ePoslovanje's `insertedOn`, which `deliveryRetriesUntil` is counted from, and the day of issue `sentDocument()` looks by,
+Moj-eRačun's `Issued` and ePoslovanje's `issuedOn`.)
+
+An identifier is the intermediary's own and is not promised to be unique, so take it for a report's only where one listed
+report alone carries it. And the last report of the list is not always the one `payment` speaks for: a report without a
+moment is listed last, while ePoslovanje's `payment` counts it as the earliest and Moj-eRačun's as no earlier than those
+its answer lists before it; and Moj-eRačun's `payment` goes by the whole second, so of two answers within one second it is
+the one its answer lists last.
+
+What the moments are differs, and `paymentReportTimesAreReceipt` says which they are:
+
+- **True at ePoslovanje**: `at` is its `createdOn`, the moment it took the report, whenever the tax authority answers it. It
+  agreed with the reporting computer's clock to the second on 2026-12-28. It is written without an offset, so in the
+  hour that comes twice on the night summer time ends it names no moment apart; send no payment report around that hour if
+  you match reports by their moments.
+- **False at Moj-eRačun**: `at` is its `dateOfFiscalization`, "when the action was fiscalized", so it may be the tax
+  authority's moment, later than your report, and it may be blank. Whether the identifier `reportPayment()` returns is
+  the one the report carries in the list is not known yet, so match by it where it is found and do without it where it is
+  not.
 
 Every call throws a `RuntimeException` with the reason when it fails, an answer cut off on its way included. The reason
 never carries the account's password or API key, whatever the intermediary echoed back: a Moj-eRačun answer about the
@@ -234,7 +274,7 @@ class InvoiceXml
         $this->supplierParty($root, $this->seller(), vatRegistered: true, operatorOib: '12345678903', operatorName: 'Ana Horvat');
         $this->customerParty($root, $this->buyer($invoice));
         $this->delivery($root, $invoice->delivered_on->toDateString());
-        $this->paymentMeans($root, $invoice->number, 'HR1210010051863000160');
+        $this->paymentMeans($root, $invoice->number, 'HR1099999991234567890');
         $this->taxTotal($root, $categories, $tax, 'EUR');
         $this->monetaryTotal($root, $net, $gross, $gross, 'EUR');
 
@@ -346,6 +386,8 @@ it('sends the invoice', function () {
     $this->gateway->hideFromLookup();  // and the next lookup of that document does not find it yet
     $this->gateway->loseNextPaymentAnswer();  // the next payment report arrives, but its answer is lost
     $this->gateway->refusePaymentNext();      // the next payment report is refused at once, as Moj-eRačun answers
+    $this->gateway->listNextPaymentReportLate(); // the next payment report is kept, but status() does not show it yet
+    $this->gateway->listLatePaymentReports();    // and now it does, with the moment it was taken at
     $this->gateway->setStatus('1001', DocumentStatus::DELIVERED, FiscalizationStatus::FISCALIZED);
 
     // ... send
@@ -367,8 +409,8 @@ It holds an app to what the real intermediaries do:
   them, so a lookup or a status asked first passes; `failNext()` fails whatever call comes next;
 - `hideFromLookup($calls)` keeps the next document whose answer is lost out of that many lookups of it (one by default),
   as an intermediary whose lists do not show a document yet minutes after it took it;
-- a standing set with `answersError` answers `fiscalization`, `payment`, their reasons and `paymentReports` as unknown
-  (null), as the real clients do;
+- a standing set with `answersError` answers `fiscalization`, `payment`, their reasons, `paymentReports` and
+  `paymentReportList` as unknown (null), as the real clients do;
 - for a `REJECTED` standing the `error` set is its `rejectionReason`, unless `setStatus()` is given one apart
   (`rejectionReason:`, the buyer's note), when `error` is its failed fiscalization's `fiscalizationError`, as ePoslovanje
   answers both; for a `REFUSED` standing `error` is the intermediary's reason (its `fiscalizationError` null, as nothing
@@ -382,6 +424,42 @@ It holds an app to what the real intermediaries do:
   `PaymentReportRefusedException` with `HTTP 400: ` and the reason, and the report still counts in `paymentReports`,
   its `payment` failed with the reason in `paymentError`.
 
+It lists every payment report it took in `paymentReportList`, one whose answer was lost and one refused at once included,
+each with its moment (in Croatian time), its answer, an identifier of its own (made up, another for every report) and its
+amount. A report taken while `paymentAnswer` is null is listed as waiting. It lists them as ePoslovanje does, unless a test
+says otherwise:
+
+- `paymentReportTimesAreReceipt` (true) is what `status()` answers under that name. True, a report's moment is the one the
+  fake took it at, for good; false, as Moj-eRačun may list it, it is the moment its answer was given: at once for a report
+  taken or refused as it is made, none while it waits, and the moment `setStatus(payment: …)` gives the answer;
+- `paymentClockSeconds` (0) is how far the intermediary's clock runs ahead of the app's, behind when negative, in every
+  moment it writes from then on;
+- `paymentReferencesReturned` (false): true has `reportPayment()` return the report's identifier, as Moj-eRačun does;
+- `paymentAmountsListed` (true): false leaves the amounts null, as Moj-eRačun's are;
+- `listsPaymentReports` (true): false answers `paymentReportList` null without an `answersError`, as a gateway that gives no
+  list;
+- `listNextPaymentReportLate()` keeps the next report it takes out of `status()`, out of the list, `paymentReports` and
+  `payment` alike, until `listLatePaymentReports()`, which lists it with the moment it was taken at;
+- `setPaymentReportList($electronicId, $list)` has `status()` list these reports of the document from then on, in the
+  clients' order (each an array of `at`, a string or a date, `status`, `error`, `reference` and `amount`, null where left
+  out, a `status` left out waiting), and answer `payment`, `paymentError` and `paymentReports` from them; null puts the
+  fake's own back. It reads `at` and `reference` as the clients do: an `at` that cannot be read, or of before the year 2000,
+  is null, a `reference` loses the spaces around it, and one blank or of zeros alone is null. It reads the latest of such
+  a list as Moj-eRačun's client does, whatever `paymentReportTimesAreReceipt` says: by the whole second, the one given last
+  of two within one second, and a report without a moment as no earlier than those given before it. ePoslovanje's client
+  goes by the microsecond and counts a report without a moment as the earliest, so a list with such a report, or with two
+  within one second, stands for Moj-eRačun alone;
+- `setStatus()` given a `payment` writes it, with its `paymentError`, to the report taken last of those listed too;
+  without one it leaves the listed reports as they are.
+
+**A count set by hand changes the count alone.** After `setStatus(paymentReports: n)`, or a number written into
+`statuses`, the list still holds exactly the reports made through the fake, each with its answer, and a `payment` given
+beside the number still goes to the report taken last, even where the number was meant to leave that one out. A test that
+means "not listed yet" says it with `listNextPaymentReportLate()`, one that means another list with
+`setPaymentReportList()`.
+
+`reset()` puts all of it back.
+
 The fake also records `payments`, `pings`, the documents asked to be fiscalized again (`refiscalized`), and every call
 with the intermediary and the service it stood in for (`calls`), so a test can see a document followed up where it went.
 `paymentAnswer` is what `status()` tells of a payment once it is reported (fiscalized unless a test says otherwise), and
@@ -393,6 +471,25 @@ and `accepted` as `status()` answers them.
 
 `UblSchema::errors($xml)` checks a document against the UBL 2.1 Invoice or CreditNote schema with the Croatian
 extension and returns what is wrong, or an empty array.
+
+## Upgrading to 0.4
+
+`EInvoiceGateway::reportPayment()` returns `?string`, the intermediary's identifier of the report, where it returned
+nothing. An app that only calls it changes nothing. A class of your own that implements `EInvoiceGateway` changes the
+method's return type and returns null where it has no identifier; it should answer `status()`'s two new keys too,
+`paymentReportList` (null for a gateway that gives no list) and `paymentReportTimesAreReceipt`. A test that compares a
+whole `status()` answer gets the two keys more.
+
+Every other key of `status()` is as it was, but for what an empty or an unreadable date in an answer can change of
+`payment`, `fiscalization` and the reasons:
+
+- a Moj-eRačun message dated before the year 2000 is read as one without a date, so it counts as no earlier than those
+  listed before it (see [The payment reports, one by one](#the-payment-reports-one-by-one)), where it was the earliest;
+- an ePoslovanje request, or an entry of a document's history, whose `createdOn` is before the year 2000 is still earlier
+  than any with a real date, but no longer later than one without a date: of several such the one listed last is the
+  latest;
+- an ePoslovanje request marked no success, without a reason, is waited for, no longer refused, when its `completedOn` is
+  before the year 2000 or cannot be read as a date. One with a reason is refused as before, whatever its `completedOn`.
 
 ## What it does not do
 

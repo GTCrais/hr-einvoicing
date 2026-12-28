@@ -14,16 +14,21 @@ use GTCrais\HrEInvoicing\Testing\FakeIntermediary;
 use Illuminate\Support\Carbon;
 
 it('keeps what was sent and reported, and answers with the standing a test set and the tax authority answer to the payment', function () {
+	$this->travelTo(Carbon::parse('2026-10-22 10:00:00', 'UTC'));
 	$gateway = new FakeEInvoiceGateway;
 
 	$sent = $gateway->send('<Invoice><cbc:ID>1/P1/1</cbc:ID></Invoice>');
 	$gateway->setStatus($sent['electronicId'], DocumentStatus::DELIVERED, FiscalizationStatus::FAILED, 'S005 Poruka nije u skladu s XML shemom');
 	$gateway->reportPayment($sent['electronicId'], '2026-10-22', 125.0);
 	$gateway->ping();
+	// The identifier the fake made up for the report
+	$reference = $gateway->status('1001')['paymentReportList'][0]['reference'];
 
 	expect($sent)->toBe(['electronicId' => '1001', 'status' => DocumentStatus::SENT])
 		->and($gateway->sent)->toHaveCount(1)
-		->and($gateway->status('1001'))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => FiscalizationStatus::FAILED, 'error' => 'S005 Poruka nije u skladu s XML shemom', 'payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 1, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => 'S005 Poruka nije u skladu s XML shemom', 'deliveryRetriesUntil' => null, 'accepted' => false])
+		->and($gateway->status('1001'))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => FiscalizationStatus::FAILED, 'error' => 'S005 Poruka nije u skladu s XML shemom', 'payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 1, 'answersError' => null, 'rejectionReason' => null, 'fiscalizationError' => 'S005 Poruka nije u skladu s XML shemom', 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => [
+			['at' => '2026-10-22T12:00:00.000000+02:00', 'status' => FiscalizationStatus::FISCALIZED, 'error' => null, 'reference' => $reference, 'amount' => 125.0],
+		], 'paymentReportTimesAreReceipt' => true])
 		// One it never sent, nor was given a standing for, it does not know, as the real ones
 		->and(fn () => $gateway->status('1002'))->toThrow(RuntimeException::class, 'The intermediary does not know the document 1002.')
 		->and(fn () => $gateway->reportPayment('1002', '2026-10-22', 10.0))->toThrow(RuntimeException::class, 'The intermediary does not know the document 1002.')
@@ -127,6 +132,339 @@ it('refuses the next payment report at once when told to, as Moj-eRačun answers
 });
 
 /**
+ * A fake that holds one delivered document, 1001, whose payments a test reports.
+ */
+function fakeWithDocument(): FakeEInvoiceGateway
+{
+	$gateway = new FakeEInvoiceGateway;
+	$gateway->send('<Invoice><cbc:ID>1/P1/1</cbc:ID></Invoice>');
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, FiscalizationStatus::FISCALIZED);
+
+	return $gateway;
+}
+
+/**
+ * The payment reports the fake lists of its document, each as the given fields alone.
+ *
+ * @return list<list<mixed>>
+ */
+function listedPayments(FakeEInvoiceGateway $gateway, string ...$fields): array
+{
+	return array_map(fn (array $report) => array_map(fn (string $field) => $report[$field], $fields), $gateway->status('1001')['paymentReportList']);
+}
+
+it('lists each payment report with the moment it took it by its own clock, whatever is answered later, its answer, its amount and an identifier of its own', function () {
+	$this->travelTo(Carbon::parse('2026-12-28 09:00:00', 'UTC'));
+	$gateway = fakeWithDocument();
+
+	$gateway->refusePaymentNext('S007 OIB iz zahtjeva nije formalno ispravan');
+	rescue(fn () => $gateway->reportPayment('1001', '2026-12-28', 125.0), report: false);
+
+	// The intermediary's clock a minute and a half ahead, then as far behind
+	$this->travelTo(Carbon::parse('2026-12-28 09:10:00', 'UTC'));
+	$gateway->paymentClockSeconds = 90;
+	$gateway->loseNextPaymentAnswer();
+	rescue(fn () => $gateway->reportPayment('1001', '2026-12-28', 125.0), report: false);
+
+	$this->travelTo(Carbon::parse('2026-12-28 09:20:00', 'UTC'));
+	$gateway->paymentClockSeconds = -90;
+	$gateway->paymentAnswer = null;
+	$gateway->reportPayment('1001', '2026-12-28', -125.0);
+
+	expect(listedPayments($gateway, 'at', 'status', 'error', 'amount'))->toBe([
+		['2026-12-28T10:00:00.000000+01:00', FiscalizationStatus::FAILED, 'S007 OIB iz zahtjeva nije formalno ispravan', 125.0],
+		['2026-12-28T10:11:30.000000+01:00', FiscalizationStatus::FISCALIZED, null, 125.0],
+		// Taken with no answer: waited for
+		['2026-12-28T10:18:30.000000+01:00', FiscalizationStatus::WAITING, null, -125.0],
+	]);
+
+	$references = array_column($gateway->status('1001')['paymentReportList'], 'reference');
+
+	expect($references)->each->toBeUuid()
+		->and(array_unique($references))->toHaveCount(3);
+
+	// Answered ten minutes later, it keeps the moment it was taken at
+	$this->travelTo(Carbon::parse('2026-12-28 09:30:00', 'UTC'));
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, payment: FiscalizationStatus::FISCALIZED);
+
+	expect(listedPayments($gateway, 'at', 'status')[2])->toBe(['2026-12-28T10:18:30.000000+01:00', FiscalizationStatus::FISCALIZED]);
+
+	// Its clock set right after it ran three hours ahead: listed by the moment, not in the order taken
+	$gateway->paymentClockSeconds = 10800;
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->paymentClockSeconds = 0;
+	$gateway->reportPayment('1001', '2026-12-28', -125.0);
+
+	expect(array_slice(listedPayments($gateway, 'at', 'amount'), 3))->toBe([['2026-12-28T10:30:00.000000+01:00', -125.0], ['2026-12-28T13:30:00.000000+01:00', 125.0]]);
+});
+
+it('lists the moment a payment report was answered at instead when told to, as Moj-eRačun may, and none while it waits', function () {
+	$this->travelTo(Carbon::parse('2026-12-28 09:00:00', 'UTC'));
+	$gateway = fakeWithDocument();
+	$gateway->paymentReportTimesAreReceipt = false;
+
+	// Taken at once, then refused on the spot: answered as they are taken
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$this->travelTo(Carbon::parse('2026-12-28 09:01:00', 'UTC'));
+	$gateway->refusePaymentNext();
+	rescue(fn () => $gateway->reportPayment('1001', '2026-12-28', -125.0), report: false);
+	$this->travelTo(Carbon::parse('2026-12-28 09:02:00', 'UTC'));
+	$gateway->paymentAnswer = FiscalizationStatus::WAITING;
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+
+	expect($gateway->status('1001')['paymentReportTimesAreReceipt'])->toBeFalse()
+		->and(listedPayments($gateway, 'at', 'status'))->toBe([
+			['2026-12-28T10:00:00.000000+01:00', FiscalizationStatus::FISCALIZED],
+			['2026-12-28T10:01:00.000000+01:00', FiscalizationStatus::FAILED],
+			[null, FiscalizationStatus::WAITING],
+		]);
+
+	// Answered ten minutes later, by a clock a minute and a half ahead; still waiting is no answer
+	$this->travelTo(Carbon::parse('2026-12-28 09:12:00', 'UTC'));
+	$gateway->paymentClockSeconds = 90;
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, payment: FiscalizationStatus::WAITING);
+
+	expect(listedPayments($gateway, 'at')[2])->toBe([null]);
+
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, payment: FiscalizationStatus::FISCALIZED);
+
+	expect(listedPayments($gateway, 'at', 'status')[2])->toBe(['2026-12-28T10:13:30.000000+01:00', FiscalizationStatus::FISCALIZED]);
+
+	// Nor does one taken with no answer at all have a moment
+	$gateway->paymentAnswer = null;
+	$gateway->reportPayment('1001', '2026-12-28', -125.0);
+
+	expect(listedPayments($gateway, 'at', 'status')[3])->toBe([null, FiscalizationStatus::WAITING]);
+});
+
+it('returns a payment report\'s identifier, the one it lists, only when told to, and lists no amount, or gives no list, when told to', function () {
+	$gateway = fakeWithDocument();
+
+	$unnamed = $gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->paymentReferencesReturned = true;
+	$named = $gateway->reportPayment('1001', '2026-12-28', -125.0);
+
+	expect($unnamed)->toBeNull()
+		->and($named)->toBeUuid()
+		->and(listedPayments($gateway, 'reference', 'amount')[1])->toBe([$named, -125.0]);
+
+	$gateway->paymentAmountsListed = false;
+
+	expect(listedPayments($gateway, 'amount'))->toBe([[null], [null]]);
+
+	// A gateway that gives no list still answers what it did before there was one
+	$gateway->listsPaymentReports = false;
+
+	expect($gateway->status('1001')['paymentReportList'])->toBeNull()
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentReports' => 2, 'answersError' => null]);
+});
+
+it('keeps a payment report told to be listed late out of the list, the count and the answer until told, then lists it with the moment it was taken at', function () {
+	$this->travelTo(Carbon::parse('2026-12-28 09:00:00', 'UTC'));
+	$gateway = fakeWithDocument();
+	$gateway->listNextPaymentReportLate();
+	$gateway->loseNextPaymentAnswer();
+
+	expect(fn () => $gateway->reportPayment('1001', '2026-12-28', 125.0))->toThrow(RuntimeException::class, 'Operation timed out')
+		->and($gateway->payments)->toHaveCount(1)
+		->and($gateway->status('1001')['paymentReportList'])->toBe([])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => null, 'paymentReports' => 0]);
+
+	$this->travelTo(Carbon::parse('2026-12-28 10:30:00', 'UTC'));
+	$gateway->listLatePaymentReports();
+
+	expect(listedPayments($gateway, 'at', 'status'))->toBe([['2026-12-28T10:00:00.000000+01:00', FiscalizationStatus::FISCALIZED]])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentReports' => 1]);
+
+	// Told once more, it lists nothing twice, and the next report is listed at once
+	$gateway->listLatePaymentReports();
+	$gateway->reportPayment('1001', '2026-12-28', -125.0);
+
+	expect(listedPayments($gateway, 'amount'))->toBe([[125.0], [-125.0]])
+		->and($gateway->status('1001')['paymentReports'])->toBe(2);
+
+	// Two of them late, the second refused on the spot: both listed, and the payment's answer the refusal with its reason
+	$gateway->listNextPaymentReportLate();
+	$gateway->listNextPaymentReportLate();
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->refusePaymentNext('S007 OIB iz zahtjeva nije formalno ispravan');
+	rescue(fn () => $gateway->reportPayment('1001', '2026-12-28', -125.0), report: false);
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentReports' => 2]);
+
+	$gateway->listLatePaymentReports();
+
+	expect(listedPayments($gateway, 'amount'))->toBe([[125.0], [-125.0], [125.0], [-125.0]])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'paymentReports' => 4]);
+});
+
+it('leaves the payment the answer of the report taken after one listed late, and lets no answer set meanwhile reach the one not listed', function () {
+	$this->travelTo(Carbon::parse('2026-12-28 09:00:00', 'UTC'));
+	$gateway = fakeWithDocument();
+	$gateway->listNextPaymentReportLate();
+	$gateway->refusePaymentNext('S007 OIB iz zahtjeva nije formalno ispravan');
+	rescue(fn () => $gateway->reportPayment('1001', '2026-12-28', 125.0), report: false);
+
+	// No report is listed to take this answer
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, payment: FiscalizationStatus::WAITING);
+
+	$this->travelTo(Carbon::parse('2026-12-28 09:10:00', 'UTC'));
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->listLatePaymentReports();
+
+	expect(listedPayments($gateway, 'at', 'status', 'error'))->toBe([
+		['2026-12-28T10:00:00.000000+01:00', FiscalizationStatus::FAILED, 'S007 OIB iz zahtjeva nije formalno ispravan'],
+		['2026-12-28T10:10:00.000000+01:00', FiscalizationStatus::FISCALIZED, null],
+	])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null, 'paymentReports' => 2]);
+});
+
+it('lists the payment reports a test gives it in the clients\' order, and answers the payment, its reason and the count from them as a client derives them, until its own are put back', function () {
+	$gateway = fakeWithDocument();
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->paymentClockSeconds = 90;
+	$gateway->paymentAmountsListed = false;
+
+	$gateway->setPaymentReportList('1001', [
+		// The latest by its moment, though given first
+		['at' => '2026-12-28T10:10:00.5', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'reference' => 'r2', 'amount' => -125],
+		['at' => '2026-12-28T09:09:00.25Z', 'status' => FiscalizationStatus::FISCALIZED, 'reference' => 'r1'],
+		['at' => Carbon::parse('2026-12-28 09:00:00', 'UTC')],
+	]);
+
+	expect($gateway->status('1001')['paymentReportList'])->toBe([
+		// Nothing left out is made up, a report without an answer waits for one, and neither the clock nor the amounts told
+		// to be left out change what a test gave
+		['at' => '2026-12-28T09:00:00.000000+00:00', 'status' => FiscalizationStatus::WAITING, 'error' => null, 'reference' => null, 'amount' => null],
+		['at' => '2026-12-28T09:09:00.250000+00:00', 'status' => FiscalizationStatus::FISCALIZED, 'error' => null, 'reference' => 'r1', 'amount' => null],
+		['at' => '2026-12-28T10:10:00.500000+01:00', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'reference' => 'r2', 'amount' => -125.0],
+	])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'paymentReports' => 3]);
+
+	// One without a moment is listed last, and counts as no earlier than those given before it
+	$gateway->setPaymentReportList('1001', [
+		['at' => '2026-12-28T10:00:00', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan'],
+		['at' => ' ', 'status' => FiscalizationStatus::WAITING],
+	]);
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::WAITING, 'paymentError' => null, 'paymentReports' => 2]);
+
+	$gateway->setPaymentReportList('1001', [
+		['at' => null, 'status' => FiscalizationStatus::WAITING],
+		['at' => '2026-12-28T10:00:00', 'status' => FiscalizationStatus::FISCALIZED],
+	]);
+
+	expect(listedPayments($gateway, 'at'))->toBe([['2026-12-28T10:00:00.000000+01:00'], [null]])
+		->and($gateway->status('1001')['payment'])->toBe(FiscalizationStatus::FISCALIZED);
+
+	// In the middle too: later than the refusal before it, and the older report after it is not the latest
+	$gateway->setPaymentReportList('1001', [
+		['at' => '2026-12-28T10:00:00', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan'],
+		['at' => null, 'status' => FiscalizationStatus::WAITING],
+		['at' => '2026-12-28T09:00:00', 'status' => FiscalizationStatus::FISCALIZED],
+	]);
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::WAITING, 'paymentError' => null, 'paymentReports' => 3]);
+
+	// Of two of the same moment the one given last is the latest
+	$gateway->setPaymentReportList('1001', [
+		['at' => '2026-12-28T10:00:00', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan'],
+		['at' => '2026-12-28T10:00:00', 'status' => FiscalizationStatus::FISCALIZED],
+	]);
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentError' => null]);
+
+	// So it is within one second, whatever the fractions say: the payment is the refusal, though the list ends with the other
+	$gateway->setPaymentReportList('1001', [
+		['at' => '2026-12-28T10:00:00.9', 'status' => FiscalizationStatus::FISCALIZED],
+		['at' => '2026-12-28T10:00:00.1', 'status' => FiscalizationStatus::FAILED, 'error' => 'S007 OIB iz zahtjeva nije formalno ispravan'],
+	]);
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S007 OIB iz zahtjeva nije formalno ispravan'])
+		->and(listedPayments($gateway, 'status'))->toBe([[FiscalizationStatus::FAILED], [FiscalizationStatus::FISCALIZED]]);
+
+	// A date before 2000, such as .NET's empty one, is no moment, and an identifier of zeros alone, its empty one too, is none
+	$gateway->setPaymentReportList('1001', [
+		['at' => '0001-01-01T00:00:00', 'reference' => '00000000-0000-0000-0000-000000000000'],
+		['at' => Carbon::parse('0001-01-01 00:00:00', 'UTC'), 'reference' => '00100'],
+		['at' => '1999-12-31T23:59:59', 'reference' => ' '],
+		['at' => '2000-01-01T00:00:00', 'reference' => '00000000-0000-0000-0000-000000000001'],
+	]);
+
+	expect(listedPayments($gateway, 'at', 'reference'))->toBe([['2000-01-01T00:00:00.000000+01:00', '00000000-0000-0000-0000-000000000001'], [null, null], [null, '00100'], [null, null]]);
+
+	// An identifier is read as the clients read it: the spaces around it off, and of zeros and dashes alone, or blank, none
+	$gateway->setPaymentReportList('1001', array_map(fn (string $reference) => ['reference' => $reference], [' r1 ', '0', '000', '0-0', "\t", '0 0', "\t0a1b-0"]));
+
+	expect(listedPayments($gateway, 'reference'))->toBe([['r1'], [null], [null], [null], [null], ['0 0'], ['0a1b-0']]);
+
+	$gateway->setPaymentReportList('1001', []);
+
+	expect($gateway->status('1001')['paymentReportList'])->toBe([])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => null, 'paymentError' => null, 'paymentReports' => 0]);
+
+	$gateway->setPaymentReportList('1001', null);
+
+	expect(listedPayments($gateway, 'status'))->toBe([[FiscalizationStatus::FISCALIZED]])
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FISCALIZED, 'paymentReports' => 1]);
+});
+
+it('writes a payment answer a test sets to the latest payment report listed alone, leaves the listed ones as they are without one, and knows none while the answers cannot be read', function () {
+	$gateway = fakeWithDocument();
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->reportPayment('1001', '2026-12-28', -125.0);
+
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, payment: FiscalizationStatus::FAILED, paymentError: 'S007 OIB iz zahtjeva nije formalno ispravan');
+
+	$answered = [[FiscalizationStatus::FISCALIZED, null], [FiscalizationStatus::FAILED, 'S007 OIB iz zahtjeva nije formalno ispravan']];
+
+	expect(listedPayments($gateway, 'status', 'error'))->toBe($answered)
+		->and($gateway->status('1001'))->toMatchArray(['payment' => FiscalizationStatus::FAILED, 'paymentError' => 'S007 OIB iz zahtjeva nije formalno ispravan', 'paymentReports' => 2]);
+
+	// A standing set without one tells of no payment, as before, and changes no report
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED);
+
+	expect(listedPayments($gateway, 'status', 'error'))->toBe($answered)
+		->and($gateway->status('1001'))->toMatchArray(['payment' => null, 'paymentError' => null, 'paymentReports' => 2]);
+
+	// Unknown, though what its moments are is known all the same
+	$gateway->paymentReportTimesAreReceipt = false;
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED, answersError: 'HTTP 503: Service Unavailable');
+
+	expect($gateway->status('1001'))->toMatchArray(['paymentReportList' => null, 'paymentReportTimesAreReceipt' => false]);
+});
+
+it('forgets the payment reports and everything a test told it of them when reset, and those of an identifier it gives out again', function () {
+	$this->travelTo(Carbon::parse('2026-12-28 09:00:00', 'UTC'));
+	$gateway = fakeWithDocument();
+	$gateway->paymentReportTimesAreReceipt = false;
+	$gateway->paymentClockSeconds = 90;
+	$gateway->paymentReferencesReturned = true;
+	$gateway->paymentAmountsListed = false;
+	$gateway->listsPaymentReports = false;
+	$gateway->reportPayment('1001', '2026-12-28', 125.0);
+	$gateway->setPaymentReportList('1001', [['at' => '2026-12-28T08:00:00', 'status' => FiscalizationStatus::FAILED]]);
+	$gateway->listNextPaymentReportLate();
+
+	$gateway->reset();
+	$gateway->setStatus('1001', DocumentStatus::DELIVERED);
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => null, 'paymentReports' => 0, 'paymentReportList' => [], 'paymentReportTimesAreReceipt' => true])
+		->and($gateway->reportPayment('1001', '2026-12-28', 125.0))->toBeNull()
+		->and(listedPayments($gateway, 'at', 'status', 'amount'))->toBe([['2026-12-28T10:00:00.000000+01:00', FiscalizationStatus::FISCALIZED, 125.0]]);
+
+	// An identifier given out again, here once the fake was reset, is a new document
+	$gateway->setPaymentReportList('1001', [['at' => '2026-12-28T08:00:00', 'status' => FiscalizationStatus::FAILED]]);
+	$gateway->send('<Invoice><cbc:ID>2/P1/1</cbc:ID></Invoice>');
+
+	expect($gateway->status('1001'))->toMatchArray(['payment' => null, 'paymentReports' => 0, 'paymentReportList' => []]);
+
+	$gateway->setPaymentReportList('1001', null);
+
+	expect($gateway->status('1001')['paymentReportList'])->toBe([]);
+});
+
+/**
  * The fake as the gateway, with an account at each intermediary on the configured services.
  */
 function fakeWithAccounts(string $mojEracunEnvironment = 'demo', string $ePoslovanjeEnvironment = 'demo'): GatewayManager
@@ -182,6 +520,20 @@ it('records which intermediary and service each call was made through, whichever
 	expect($fake->payments[0])->toMatchArray(['intermediary' => 'eposlovanje', 'environment' => 'demo'])
 		->and($fake->calls[1])->toBe(['method' => 'reportPayment', 'electronicId' => '1001', 'intermediary' => 'eposlovanje', 'environment' => 'demo'])
 		->and($fake->calls[2])->toBe(['method' => 'ping', 'electronicId' => null, 'intermediary' => 'mojeracun', 'environment' => 'production']);
+});
+
+it('hands a payment report\'s identifier through from the fake when asked as an intermediary, and the list of the reports with it', function () {
+	$manager = fakeWithAccounts();
+	$mojEracun = $manager->driver('mojeracun');
+	$electronicId = $mojEracun->send('<Invoice><cbc:ID>1/P1/1</cbc:ID></Invoice>')['electronicId'];
+
+	$unnamed = $mojEracun->reportPayment($electronicId, '2026-12-28', 125.0);
+	$manager->fake()->paymentReferencesReturned = true;
+	$named = $mojEracun->reportPayment($electronicId, '2026-12-28', -125.0);
+
+	expect($unnamed)->toBeNull()
+		->and($named)->toBeUuid()
+		->and($mojEracun->status($electronicId)['paymentReportList'][1]['reference'])->toBe($named);
 });
 
 it('finds a document only through the intermediary and the service it was sent through, as the real ones know nothing of the others', function () {
@@ -302,8 +654,8 @@ it('leaves the tax authority\'s answers and their reasons unknown while they can
 	$gateway->setStatus($delivered, DocumentStatus::DELIVERED, FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka', FiscalizationStatus::FAILED, 'S007 OIB iz zahtjeva nije formalno ispravan', answersError: 'HTTP 503: Service Unavailable');
 	$gateway->setStatus($rejected, DocumentStatus::REJECTED, FiscalizationStatus::FISCALIZED, 'Neuspješna dostava', answersError: 'HTTP 503: Service Unavailable');
 
-	expect($gateway->status($delivered))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => 'HTTP 503: Service Unavailable', 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false])
-		->and($gateway->status($rejected))->toBe(['status' => DocumentStatus::REJECTED, 'fiscalization' => null, 'error' => 'Neuspješna dostava', 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => 'HTTP 503: Service Unavailable', 'rejectionReason' => 'Neuspješna dostava', 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false]);
+	expect($gateway->status($delivered))->toBe(['status' => DocumentStatus::DELIVERED, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => 'HTTP 503: Service Unavailable', 'rejectionReason' => null, 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => null, 'paymentReportTimesAreReceipt' => true])
+		->and($gateway->status($rejected))->toBe(['status' => DocumentStatus::REJECTED, 'fiscalization' => null, 'error' => 'Neuspješna dostava', 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => 'HTTP 503: Service Unavailable', 'rejectionReason' => 'Neuspješna dostava', 'fiscalizationError' => null, 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => null, 'paymentReportTimesAreReceipt' => true]);
 });
 
 it('keeps why the buyer rejected a document apart from why its fiscalization failed, and asked to fiscalize it again clears only the fiscalization\'s', function () {
@@ -312,7 +664,7 @@ it('keeps why the buyer rejected a document apart from why its fiscalization fai
 	$gateway->setStatus($rejected, DocumentStatus::REJECTED, FiscalizationStatus::FAILED, 'S006 Pristupna točka nije ovlaštena za dostavu podataka', rejectionReason: 'iznos nije ispravan');
 
 	// As ePoslovanje answers such a document
-	expect($gateway->status($rejected))->toBe(['status' => DocumentStatus::REJECTED, 'fiscalization' => FiscalizationStatus::FAILED, 'error' => 'iznos nije ispravan', 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => 'iznos nije ispravan', 'fiscalizationError' => 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 'deliveryRetriesUntil' => null, 'accepted' => false]);
+	expect($gateway->status($rejected))->toBe(['status' => DocumentStatus::REJECTED, 'fiscalization' => FiscalizationStatus::FAILED, 'error' => 'iznos nije ispravan', 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => 'iznos nije ispravan', 'fiscalizationError' => 'S006 Pristupna točka nije ovlaštena za dostavu podataka', 'deliveryRetriesUntil' => null, 'accepted' => false, 'paymentReportList' => [], 'paymentReportTimesAreReceipt' => true]);
 
 	$gateway->fiscalizeAgain($rejected);
 

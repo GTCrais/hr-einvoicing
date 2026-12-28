@@ -12,6 +12,8 @@ use GTCrais\HrEInvoicing\Exceptions\EInvoiceRefusedException;
 use GTCrais\HrEInvoicing\Exceptions\EInvoiceUnavailableException;
 use GTCrais\HrEInvoicing\Exceptions\PaymentReportRefusedException;
 use GTCrais\HrEInvoicing\FiscalizationStatus;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
 use RuntimeException;
 
 /**
@@ -24,7 +26,12 @@ use RuntimeException;
  * intermediary whose lists do not show it yet. Like the real ones, it refuses a document of a number it holds already
  * for the year, unless the one it holds was refused, an undelivered one included until a test deletes it
  * (deleteDocument(), as ePoslovanje's user deletes one in its web application); and it lists the business units a test
- * gave a company (businessUnits). When
+ * gave a company (businessUnits). It lists the payment reports it took one by one (status()'s paymentReportList), each
+ * with its moment, its answer, an identifier of its own and its amount, as ePoslovanje does unless a test tells it
+ * otherwise: whose moment it names (paymentReportTimesAreReceipt), a clock apart from the app's (paymentClockSeconds),
+ * the identifier returned by reportPayment() (paymentReferencesReturned), no amounts (paymentAmountsListed), no list at
+ * all (listsPaymentReports), a report listed late (listNextPaymentReportLate()) or a list of the test's own
+ * (setPaymentReportList()). When
  * config('hrEInvoicing.gateway') is "fake" it is the gateway, one for the whole run, and GatewayManager hands it out
  * for every intermediary and service as a FakeIntermediary, which can do what that intermediary's real client can,
  * needs an account there as the client does, and makes its calls through this fake as that intermediary on that
@@ -35,6 +42,12 @@ use RuntimeException;
  */
 class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusinessUnits
 {
+	/** The time zone the payment reports' moments are written in, and one a test gives without an offset is read in: Croatian time, as the real clients read it */
+	protected const string TIMEZONE = 'Europe/Zagreb';
+
+	/** The first year a moment a test gives a payment report can name, as the real clients read one: an earlier date is an empty one */
+	protected const int EARLIEST_YEAR = 2000;
+
 	/** @var list<string> */
 	public array $sent = [];
 
@@ -63,6 +76,24 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 	/** The tax authority's answer to a payment as it is reported, which status() then tells */
 	public ?FiscalizationStatus $paymentAnswer = FiscalizationStatus::FISCALIZED;
 
+	/**
+	 * Whether the moment of a listed payment report is the one the fake took it at, for good, as ePoslovanje lists it;
+	 * false lists the moment its answer was given, null while it waits for one, as Moj-eRačun may
+	 */
+	public bool $paymentReportTimesAreReceipt = true;
+
+	/** The seconds the intermediary's clock runs ahead of this one, or behind when negative, in the moments of the payment reports from now on */
+	public int $paymentClockSeconds = 0;
+
+	/** Whether reportPayment() returns the report's identifier, as Moj-eRačun does; the list carries it either way */
+	public bool $paymentReferencesReturned = false;
+
+	/** Whether the listed payment reports carry their amounts, as ePoslovanje's do; Moj-eRačun's carry none */
+	public bool $paymentAmountsListed = true;
+
+	/** Whether status() lists the payment reports at all; false stands for a gateway that gives no list, which is null then */
+	public bool $listsPaymentReports = true;
+
 	/** Sends whose document is kept but whose answer never comes back */
 	public int $answersToLose = 0;
 
@@ -74,6 +105,15 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 
 	/** The payment reports the tax authority is to refuse at once, as Moj-eRačun answers them, each with its reason @var list<string> */
 	protected array $paymentRefusals = [];
+
+	/** The payment reports to come that are listed only later */
+	protected int $paymentReportsToListLate = 0;
+
+	/** The payment reports taken of each document, by its identifier, in the order they were taken: answer is null for one taken with a null paymentAnswer, late says it is not listed yet @var array<string, list<array{takenAt: CarbonImmutable, answeredAt: ?CarbonImmutable, answer: ?FiscalizationStatus, error: ?string, reference: string, amount: float, late: bool}>> */
+	protected array $paymentReportsTaken = [];
+
+	/** The payment reports a test listed for a document in place of the fake's own, by its identifier, in the order given @var array<string, list<array{at: ?CarbonImmutable, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>> */
+	protected array $paymentReportsGiven = [];
 
 	/** The lookups the next document whose answer is lost is kept out of */
 	protected int $lookupsToHide = 0;
@@ -111,10 +151,18 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 		$this->businessUnits = [];
 		$this->sendStatus = DocumentStatus::SENT;
 		$this->paymentAnswer = FiscalizationStatus::FISCALIZED;
+		$this->paymentReportTimesAreReceipt = true;
+		$this->paymentClockSeconds = 0;
+		$this->paymentReferencesReturned = false;
+		$this->paymentAmountsListed = true;
+		$this->listsPaymentReports = true;
 		$this->answersToLose = 0;
 		$this->paymentAnswersToLose = 0;
 		$this->failures = [];
 		$this->paymentRefusals = [];
+		$this->paymentReportsToListLate = 0;
+		$this->paymentReportsTaken = [];
+		$this->paymentReportsGiven = [];
 		$this->lookupsToHide = 0;
 		$this->hiddenFromLookups = [];
 		$this->intermediary = null;
@@ -200,11 +248,86 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 	}
 
 	/**
+	 * Take the next payment report, whatever comes of it, but keep it out of status(), out of the list, the count and the
+	 * payment's answer alike, until listLatePaymentReports() is called, as an intermediary whose answers do not show a
+	 * report yet minutes after it took it.
+	 */
+	public function listNextPaymentReportLate(): void
+	{
+		$this->paymentReportsToListLate++;
+	}
+
+	/**
+	 * List the payment reports kept out of status() until now (listNextPaymentReportLate()), each with the moment it was
+	 * taken at, not this one, and counted; the payment's answer is then the one of the report taken last, of all the fake
+	 * holds.
+	 */
+	public function listLatePaymentReports(): void
+	{
+		foreach ($this->paymentReportsTaken as $electronicId => $reports) {
+			$late = array_keys(array_filter($reports, fn (array $report) => $report['late']));
+
+			foreach ($late as $index) {
+				$this->paymentReportsTaken[$electronicId][$index]['late'] = false;
+			}
+
+			if ($late === [] || !isset($this->statuses[$electronicId])) {
+				continue;
+			}
+
+			$this->statuses[$electronicId]['paymentReports'] += count($late);
+
+			// A report taken after it, and listed before, keeps its own answer the payment's
+			if (end($late) === array_key_last($reports)) {
+				$this->statuses[$electronicId]['payment'] = end($reports)['answer'];
+				$this->statuses[$electronicId]['paymentError'] = end($reports)['error'];
+			}
+		}
+	}
+
+	/**
+	 * List these payment reports of a document from now on in place of the fake's own, each of a moment (at: a string,
+	 * read in Croatian time when it carries no offset, or a date), a status (waiting when none is given, as a report no
+	 * one has answered), an error, a reference and an amount, null where left out. They are answered as given, whatever
+	 * paymentClockSeconds, paymentAmountsListed and setStatus() say, but for what both clients read otherwise: a moment that
+	 * cannot be read, or of before EARLIEST_YEAR, is null (momentOf()), and so is a reference that names none, while one
+	 * that is kept loses the spaces around it (referenceOf()). They are in the clients' order: the oldest first, those
+	 * without a moment last. payment, paymentError and paymentReports are then answered from them as MojEracunClient derives
+	 * them, whatever paymentReportTimesAreReceipt says: the answer of the latest by its moment, to the whole second, where
+	 * the one given last is the latest of those within one second, and one without a moment counts as no earlier than those
+	 * given before it; and how many there are. EPoslovanjeClient goes by the microsecond and counts one without a moment as
+	 * the earliest, so a list with a report without a moment, or with two within one second, stands for Moj-eRačun alone.
+	 * Null puts the fake's own reports back.
+	 *
+	 * @param  list<array{at?: string|DateTimeInterface|null, status?: ?FiscalizationStatus, error?: ?string, reference?: ?string, amount?: int|float|null}>|null  $list
+	 */
+	public function setPaymentReportList(string $electronicId, ?array $list): void
+	{
+		if ($list === null) {
+			unset($this->paymentReportsGiven[$electronicId]);
+
+			return;
+		}
+
+		$this->paymentReportsGiven[$electronicId] = array_map(fn (array $report) => [
+			'at' => $this->momentOf($report['at'] ?? null),
+			'status' => $report['status'] ?? FiscalizationStatus::WAITING,
+			'error' => $report['error'] ?? null,
+			'reference' => $this->referenceOf($report['reference'] ?? null),
+			'amount' => isset($report['amount']) ? (float) $report['amount'] : null,
+		], array_values($list));
+	}
+
+	/**
 	 * What the intermediary will answer for a document from now on; with answersError, the standing alone, the tax
 	 * authority's answers not read. The error is the failed fiscalization's reason (or a refused document's, or the
 	 * failed delivery's, undelivered or tried again); for a REJECTED standing it is why the buyer rejected it, unless
 	 * that is given apart as rejectionReason (the buyer's note), as ePoslovanje keeps it apart from the tax authority's
-	 * answer. The payment reports it holds stay as many as were reported through it, unless a number is given.
+	 * answer. The payment reports it holds stay as many as were reported through it, unless a number is given, which
+	 * changes the count alone: the list still holds every report made through the fake, no more and no fewer (one not
+	 * listed yet is listNextPaymentReportLate()'s, another list setPaymentReportList()'s). A payment given is the answer of
+	 * the report taken last of those listed too, with its reason, and where the moments listed are the answers'
+	 * (paymentReportTimesAreReceipt false) it is given now; without one the reports keep the answers they have.
 	 */
 	public function setStatus(string $electronicId, DocumentStatus $status, ?FiscalizationStatus $fiscalization = null, ?string $error = null, ?FiscalizationStatus $payment = null, ?string $paymentError = null, ?string $answersError = null, ?int $paymentReports = null, ?string $rejectionReason = null, ?string $deliveryRetriesUntil = null, bool $accepted = false): void
 	{
@@ -218,6 +341,10 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 			'rejectionReason' => $rejected ? ($rejectionReason ?? $error) : null,
 			'deliveryRetriesUntil' => $status === DocumentStatus::SENT ? $deliveryRetriesUntil : null, 'accepted' => $accepted,
 		];
+
+		if ($payment !== null) {
+			$this->answerLatestPaymentReport($electronicId, $payment, $paymentError);
+		}
 	}
 
 	/**
@@ -261,7 +388,7 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 
 		$this->statuses[$electronicId] = ['status' => $this->sendStatus, 'fiscalization' => null, 'error' => null, 'payment' => null, 'paymentError' => null, 'paymentReports' => 0, 'answersError' => null, 'rejectionReason' => null, 'deliveryRetriesUntil' => null, 'accepted' => false];
 		// An identifier given out again, after a test emptied sent, is a new document
-		unset($this->hiddenFromLookups[$electronicId]);
+		unset($this->hiddenFromLookups[$electronicId], $this->paymentReportsTaken[$electronicId], $this->paymentReportsGiven[$electronicId]);
 
 		if ($this->intermediary !== null) {
 			$this->sentThrough[$electronicId] = ['intermediary' => $this->intermediary, 'environment' => $this->environment];
@@ -319,7 +446,8 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 	 * rejected document (`rejectionReason`), else the one set: the tax authority's about its fiscalization
 	 * (`fiscalizationError`) when it failed, which a rejected document answers apart, a refused document's, or a failed
 	 * delivery's, undelivered or tried again. With answersError, the tax authority's answers are
-	 * unknown, as the real clients leave them: fiscalization, payment, their reasons and the payment reports held.
+	 * unknown, as the real clients leave them: fiscalization, payment, their reasons and the payment reports held, their
+	 * list with them.
 	 */
 	public function status(string $electronicId): array
 	{
@@ -334,22 +462,30 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 			return [
 				'status' => $answer['status'], 'fiscalization' => null, 'error' => $rejectionReason, 'payment' => null, 'paymentError' => null, 'paymentReports' => null, 'answersError' => $answer['answersError'],
 				'rejectionReason' => $rejectionReason, 'fiscalizationError' => null, 'deliveryRetriesUntil' => $answer['deliveryRetriesUntil'] ?? null, 'accepted' => $answer['accepted'] ?? false,
+				'paymentReportList' => null, 'paymentReportTimesAreReceipt' => $this->paymentReportTimesAreReceipt,
 			];
 		}
 
+		$given = $this->paymentReportsGiven[$electronicId] ?? null;
+		$latestGiven = $given !== null ? $this->latestGiven($given) : null;
+
 		return [
-			'status' => $answer['status'], 'fiscalization' => $answer['fiscalization'], 'error' => $rejectionReason ?? $answer['error'], 'payment' => $answer['payment'], 'paymentError' => $answer['paymentError'],
-			'paymentReports' => $answer['paymentReports'], 'answersError' => null,
+			'status' => $answer['status'], 'fiscalization' => $answer['fiscalization'], 'error' => $rejectionReason ?? $answer['error'],
+			'payment' => $given !== null ? ($latestGiven['status'] ?? null) : $answer['payment'], 'paymentError' => $given !== null ? ($latestGiven['error'] ?? null) : $answer['paymentError'],
+			'paymentReports' => $given !== null ? count($given) : $answer['paymentReports'], 'answersError' => null,
 			'rejectionReason' => $rejectionReason, 'fiscalizationError' => $answer['fiscalization'] === FiscalizationStatus::FAILED ? $answer['error'] : null,
 			'deliveryRetriesUntil' => $answer['deliveryRetriesUntil'] ?? null, 'accepted' => $answer['accepted'] ?? false,
+			'paymentReportList' => $this->listsPaymentReports ? $this->listed($given ?? $this->ownPaymentReports($electronicId)) : null, 'paymentReportTimesAreReceipt' => $this->paymentReportTimesAreReceipt,
 		];
 	}
 
 	/**
 	 * Takes the report and answers it as paymentAnswer says, later in status(), as ePoslovanje answers; one a test had
 	 * refused (refusePaymentNext()) is refused at once, as Moj-eRačun answers, and still counts among the reports held.
+	 * Every report is listed with an identifier of its own, made up, which is returned only where a test asked for it
+	 * (paymentReferencesReturned); one a test wants listed late (listNextPaymentReportLate()) is kept, and counts later.
 	 */
-	public function reportPayment(string $electronicId, string $paidOn, float $amount): void
+	public function reportPayment(string $electronicId, string $paidOn, float $amount): ?string
 	{
 		$this->record('reportPayment', $electronicId);
 		$this->refuseIfAsked('reportPayment');
@@ -357,9 +493,18 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 
 		$this->payments[] = ['electronicId' => $electronicId, 'paidOn' => $paidOn, 'amount' => $amount, 'intermediary' => $this->intermediary, 'environment' => $this->environment];
 		$refusal = array_shift($this->paymentRefusals);
+		$answer = $refusal === null ? $this->paymentAnswer : FiscalizationStatus::FAILED;
+		$reference = (string) Str::uuid();
+		$late = $this->paymentReportsToListLate > 0;
+		$this->paymentReportsToListLate -= $late ? 1 : 0;
 
-		if (isset($this->statuses[$electronicId])) {
-			$this->statuses[$electronicId]['payment'] = $refusal === null ? $this->paymentAnswer : FiscalizationStatus::FAILED;
+		$this->paymentReportsTaken[$electronicId][] = [
+			'takenAt' => $this->intermediaryNow(), 'answeredAt' => $this->answeredAt($answer), 'answer' => $answer, 'error' => $refusal,
+			'reference' => $reference, 'amount' => $amount, 'late' => $late,
+		];
+
+		if (!$late && isset($this->statuses[$electronicId])) {
+			$this->statuses[$electronicId]['payment'] = $answer;
 			$this->statuses[$electronicId]['paymentError'] = $refusal;
 			$this->statuses[$electronicId]['paymentReports']++;
 		}
@@ -373,6 +518,8 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 		if ($refusal !== null) {
 			throw new PaymentReportRefusedException('HTTP 400: ' . $refusal);
 		}
+
+		return $this->paymentReferencesReturned ? $reference : null;
 	}
 
 	/**
@@ -427,6 +574,124 @@ class FakeEInvoiceGateway implements EInvoiceGateway, FiscalizesAgain, ListsBusi
 				throw new EInvoiceRefusedException('HTTP 400: Document with identical internal number=' . $number . ($year !== '' ? ', for issue year ' . $year : '') . ' already exists with EID=' . $electronicId . '.');
 			}
 		}
+	}
+
+	/**
+	 * Give the latest payment report listed of the document, the one taken last, this answer from now on; the moment it
+	 * was taken at stays.
+	 */
+	protected function answerLatestPaymentReport(string $electronicId, FiscalizationStatus $answer, ?string $error): void
+	{
+		$index = array_key_last(array_filter($this->paymentReportsTaken[$electronicId] ?? [], fn (array $report) => !$report['late']));
+
+		if ($index === null) {
+			return;
+		}
+
+		$this->paymentReportsTaken[$electronicId][$index] = [...$this->paymentReportsTaken[$electronicId][$index], 'answer' => $answer, 'error' => $error, 'answeredAt' => $this->answeredAt($answer)];
+	}
+
+	/**
+	 * The payment reports the fake took of the document and lists by now, in the order it took them, each with the moment
+	 * and the amount a test has it list.
+	 *
+	 * @return list<array{at: ?CarbonImmutable, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>
+	 */
+	protected function ownPaymentReports(string $electronicId): array
+	{
+		return array_map(fn (array $report) => [
+			'at' => $this->paymentReportTimesAreReceipt ? $report['takenAt'] : $report['answeredAt'],
+			'status' => $report['answer'] ?? FiscalizationStatus::WAITING, 'error' => $report['error'],
+			'reference' => $report['reference'], 'amount' => $this->paymentAmountsListed ? $report['amount'] : null,
+		], array_values(array_filter($this->paymentReportsTaken[$electronicId] ?? [], fn (array $report) => !$report['late'])));
+	}
+
+	/**
+	 * Payment reports as status() lists them, in the real clients' order: the oldest first, those without a moment last,
+	 * those of the same moment as they come; the moment written as the clients write it.
+	 *
+	 * @param  list<array{at: ?CarbonImmutable, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>  $reports
+	 * @return list<array{at: ?string, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>
+	 */
+	protected function listed(array $reports): array
+	{
+		return collect($reports)
+			->sortBy(fn (array $report) => $report['at']?->getPreciseTimestamp() ?? INF)
+			->map(fn (array $report) => [...$report, 'at' => $report['at']?->format('Y-m-d\TH:i:s.uP')])
+			->values()
+			->all();
+	}
+
+	/**
+	 * The latest of the payment reports a test listed, whose answer is the payment's: by the moment, to the whole second,
+	 * the one given last of those within one second, and one without a moment counting as no earlier than those given
+	 * before it, as MojEracunClient reads the latest answer.
+	 *
+	 * @param  list<array{at: ?CarbonImmutable, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}>  $reports
+	 * @return array{at: ?CarbonImmutable, status: FiscalizationStatus, error: ?string, reference: ?string, amount: ?float}|null
+	 */
+	protected function latestGiven(array $reports): ?array
+	{
+		$latest = null;
+		$latestAt = null;
+
+		foreach ($reports as $report) {
+			$at = $report['at']?->getTimestamp();
+
+			if ($at === null || $latestAt === null || $at >= $latestAt) {
+				$latest = $report;
+				$latestAt = $at ?? $latestAt;
+			}
+		}
+
+		return $latest;
+	}
+
+	/**
+	 * The moment a test gave for a payment report, a date written without an offset read in Croatian time as the real
+	 * clients read it; null when it gave none that can be read, or one before EARLIEST_YEAR.
+	 */
+	protected function momentOf(string|DateTimeInterface|null $at): ?CarbonImmutable
+	{
+		if ($at === null || (is_string($at) && trim($at) === '')) {
+			return null;
+		}
+
+		try {
+			$moment = is_string($at) ? CarbonImmutable::parse($at, self::TIMEZONE) : CarbonImmutable::instance($at);
+		} catch (InvalidArgumentException) {
+			return null;
+		}
+
+		return $moment->year >= self::EARLIEST_YEAR ? $moment : null;
+	}
+
+	/**
+	 * The identifier a test gave for a payment report, as both clients read one: without the spaces around it, and null
+	 * when it is blank or of zeros alone.
+	 */
+	protected function referenceOf(mixed $reference): ?string
+	{
+		$reference = is_scalar($reference) ? trim((string) $reference) : '';
+
+		return trim($reference, '0-') !== '' ? $reference : null;
+	}
+
+	/**
+	 * The moment by the intermediary's clock (paymentClockSeconds), in Croatian time as it writes one.
+	 */
+	protected function intermediaryNow(): CarbonImmutable
+	{
+		return CarbonImmutable::now(self::TIMEZONE)->addSeconds($this->paymentClockSeconds);
+	}
+
+	/**
+	 * The moment an answer given now is given at, by the intermediary's clock; none while the tax authority has not
+	 * answered.
+	 */
+	protected function answeredAt(?FiscalizationStatus $answer): ?CarbonImmutable
+	{
+		return $answer === null || $answer === FiscalizationStatus::WAITING ? null : $this->intermediaryNow();
 	}
 
 	/**
